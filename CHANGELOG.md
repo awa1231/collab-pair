@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.0
+
+- Report batching for managers with several workers: reports are collected for 30s (or 6 reports) and delivered as one digest, blocked first; the next digest waits until the manager finishes the previous one. A single-worker manager still gets immediate reports.
+
 ## 1.5.4
 
 - Settings page simplified: compact header, a three-step quick guide with expandable detailed instructions, and collapsible cross-device / all-tasks cards.

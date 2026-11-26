@@ -43,7 +43,7 @@ const REPORTS = new Set(['done', 'partial', 'blocked'])
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.5.4'
+const ENGINE = 'collab-pair/1.6.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
@@ -66,6 +66,9 @@ function resolveConfig(raw) {
     maxHistory: clampInt(value.maxHistory, 1, 100, 20),
     notifyWorkerOnDone: value.notifyWorkerOnDone !== false,
     autoRelay: value.autoRelay !== false,
+    reportBatching: value.reportBatching !== false,
+    batchWindowSeconds: clampInt(value.batchWindowSeconds, 5, 300, 30),
+    batchMaxReports: clampInt(value.batchMaxReports, 2, 20, 6),
     addPrefix: value.addPrefix !== false,
     language: value.language === 'en' ? 'en' : 'zh',
     prefixManager: prefixFor(value.prefixManager, 'manager', value.language === 'en' ? 'en' : 'zh'),
@@ -366,6 +369,17 @@ const LANGUAGES = {
       )
       return lines.join('\n')
     },
+    digest({ items, marker }) {
+      const lines = [`【协作回报汇总 · ${items.length} 条】`, '']
+      for (const [index, item] of items.entries()) {
+        lines.push(`${index + 1}) ${item.workerTitle || '（未命名对话）'} · 第 ${item.round} 轮 · ${item.statusLabel}`)
+        if (item.summary) lines.push(`   摘要：${item.summary}`)
+        if (item.next) lines.push(`   下一步：${item.next}`)
+        lines.push('')
+      }
+      lines.push('请逐条验收；需要细节时打开对应员工对话。先处理「阻塞/失败」，再继续派发。', marker)
+      return lines.join('\n')
+    },
     done({ summary, marker }) {
       return [
         '【协作结束】',
@@ -507,6 +521,17 @@ const LANGUAGES = {
       )
       return lines.join('\n')
     },
+    digest({ items, marker }) {
+      const lines = [`[Collaboration report digest · ${items.length}]`, '']
+      for (const [index, item] of items.entries()) {
+        lines.push(`${index + 1}) ${item.workerTitle || '(unnamed conversation)'} · round ${item.round} · ${item.statusLabel}`)
+        if (item.summary) lines.push(`   Summary: ${item.summary}`)
+        if (item.next) lines.push(`   Next: ${item.next}`)
+        lines.push('')
+      }
+      lines.push('Review each item; open the worker conversation for details. Handle blocked/failed items first, then dispatch again.', marker)
+      return lines.join('\n')
+    },
     done({ summary, marker }) {
       return [
         '[Collaboration finished]',
@@ -539,6 +564,7 @@ export function apply(ctx, rawConfig) {
   /** workerId -> linkId, only while that worker link is active. */
   const byWorker = new Map()
   const relays = new Map()
+  const reportBatches = new Map()
   const toolExecutors = {}
   let storageState = 'pending'
   let storageError = null
@@ -589,6 +615,10 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => () => {
     alive = false
     if (watchdogTimer !== undefined) clearInterval(watchdogTimer)
+    for (const batch of reportBatches.values()) {
+      if (batch.timer !== null) clearTimeout(batch.timer)
+      if (batch.safety !== null) clearTimeout(batch.safety)
+    }
   })
   if (cfg.autoNudge) watchdogTimer = setInterval(() => { void runWatchdog() }, 60000)
   setTimeout(() => { void recoverPendingLinks() }, 5000)
@@ -1341,26 +1371,7 @@ export function apply(ctx, rawConfig) {
     ].slice(-cfg.maxHistory)
     link.updatedAt = Date.now()
     await persist(link)
-    const text = reportText({ link, pending, report, finalText: summary, reason: '远程回报', workerTitle: link.label || link.remote.alias })
-    if (!cfg.autoRelay) return
-    try {
-      await deliver(link.manager, text, link.lastReport.relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
-    } catch (error) {
-      link.lastReport.deliveryError = String(error instanceof Error ? error.message : error)
-      await persist(link)
-      ctx.logger.warn(`collab-pair: delivering a remote report for ${link.id} failed: ${String(error)}`)
-      setTimeout(() => {
-        if (!alive) return
-        void deliver(link.manager, text, link.lastReport.relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
-          .then(async () => {
-            if (link.lastReport !== null && link.lastReport.deliveryError !== undefined) {
-              delete link.lastReport.deliveryError
-              await persist(link)
-            }
-          })
-          .catch((retryError) => ctx.logger.warn(`collab-pair: remote relay retry for ${link.id} failed: ${String(retryError)}`))
-      }, 60000)
-    }
+    await deliverManagerReport({ link, pending, report, finalText: summary, reason: '远程回报', workerTitle: link.label || link.remote.alias })
   }
 
   /** Worker side: the manager closed this collaboration. */
@@ -1985,29 +1996,7 @@ export function apply(ctx, rawConfig) {
     current.updatedAt = Date.now()
     await persist(current)
     if (!cfg.autoRelay) return
-    const text = reportText({ link: current, pending, report, finalText, reason, workerTitle })
-    const relayRequestId = current.lastReport.relayRequestId
-    try {
-      await deliver(current.manager, text, relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
-    } catch (error) {
-      current.lastReport.deliveryError = String(error instanceof Error ? error.message : error)
-      await persist(current)
-      ctx.logger.warn(`collab-pair: delivering round ${pending.round} for ${current.worker} to the manager failed: ${String(error)}`)
-      // One bounded retry keeps an unattended run alive across a transient failure.
-      setTimeout(() => {
-        if (!alive) return
-        void deliver(current.manager, text, relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
-          .then(async () => {
-            if (current.lastReport !== null && current.lastReport.deliveryError !== undefined) {
-              delete current.lastReport.deliveryError
-              await persist(current)
-            }
-          })
-          .catch((retryError) => {
-            ctx.logger.warn(`collab-pair: relay retry for ${current.id} failed: ${String(retryError)}`)
-          })
-      }, 60000)
-    }
+    await deliverManagerReport({ link: current, pending, report, finalText, reason, workerTitle })
   }
 
   /**
@@ -2122,6 +2111,121 @@ export function apply(ctx, rawConfig) {
     })
   }
 
+  /** Deliver one report immediately, or add it to the manager's digest. */
+  async function deliverManagerReport({ link, pending, report, finalText, reason, workerTitle }) {
+    if (!cfg.autoRelay) return
+    if (!cfg.reportBatching || managerLinks(link.manager, true).length <= 1) {
+      const text = reportText({ link, pending, report, finalText, reason, workerTitle })
+      const relayRequestId = link.lastReport?.relayRequestId ?? `cp-${link.id}-r${pending.round}-to-manager`
+      try {
+        await deliver(link.manager, text, relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
+      } catch (error) {
+        if (link.lastReport !== null) {
+          link.lastReport.deliveryError = String(error instanceof Error ? error.message : error)
+          await persist(link)
+        }
+        ctx.logger.warn(`collab-pair: delivering a report for ${link.id} to the manager failed: ${String(error)}`)
+        setTimeout(() => {
+          if (!alive) return
+          void deliver(link.manager, text, relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
+            .then(async () => {
+              if (link.lastReport !== null && link.lastReport.deliveryError !== undefined) {
+                delete link.lastReport.deliveryError
+                await persist(link)
+              }
+            })
+            .catch((retryError) => ctx.logger.warn(`collab-pair: relay retry for ${link.id} failed: ${String(retryError)}`))
+        }, 60000)
+      }
+      return
+    }
+    enqueueManagerReport(link.manager, {
+      linkId: link.id,
+      workerTitle: workerTitle || link.label || link.worker,
+      round: pending.round,
+      status: report?.status ?? 'unreported',
+      statusLabel: L.statusLabel(report?.status ?? 'unreported'),
+      summary: clip(report?.summary ?? '', 800),
+      next: clip(report?.next ?? '', 300),
+    })
+  }
+
+  /** Add one report to a manager's digest window. */
+  function enqueueManagerReport(managerId, item) {
+    let batch = reportBatches.get(managerId)
+    if (batch === undefined) {
+      batch = { items: [], timer: null, inFlight: null, safety: null }
+      reportBatches.set(managerId, batch)
+    }
+    batch.items.push(item)
+    if (batch.inFlight !== null) return
+    if (batch.items.length >= cfg.batchMaxReports) {
+      void flushManagerReports(managerId)
+      return
+    }
+    if (batch.timer === null) {
+      batch.timer = setTimeout(() => {
+        batch.timer = null
+        void flushManagerReports(managerId)
+      }, cfg.batchWindowSeconds * 1000)
+    }
+  }
+
+  /** Send one digest for a manager, then wait for that turn to be read. */
+  async function flushManagerReports(managerId) {
+    const batch = reportBatches.get(managerId)
+    if (batch === undefined || batch.inFlight !== null || batch.items.length === 0) return
+    const items = batch.items.splice(0, batch.items.length)
+    const priority = (status) => (status === 'blocked' ? 0 : status === 'partial' ? 1 : status === 'done' ? 2 : 3)
+    items.sort((left, right) => priority(left.status) - priority(right.status))
+    const marker = `[[collab-digest:${randomUUID().slice(0, 8)}]]`
+    const requestId = `cp-digest-${managerId}-${Date.now()}`
+    const text = L.digest({ items, marker })
+    batch.inFlight = { requestId, marker, sentAt: Date.now() }
+    try {
+      await deliver(managerId, text, requestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
+    } catch (error) {
+      batch.inFlight = null
+      batch.items.unshift(...items)
+      if (batch.timer === null) {
+        batch.timer = setTimeout(() => {
+          batch.timer = null
+          void flushManagerReports(managerId)
+        }, 60000)
+      }
+      ctx.logger.warn(`collab-pair: delivering a report digest for ${managerId} failed: ${String(error)}`)
+      return
+    }
+    batch.safety = setTimeout(() => {
+      if (batch.inFlight !== null) {
+        batch.inFlight = null
+        void flushManagerReports(managerId)
+      }
+    }, 15 * 60000)
+  }
+
+  /** A manager finished a turn: release the digest if that turn read it. */
+  function releaseManagerBatch(session, event) {
+    const batch = reportBatches.get(session.id)
+    if (batch === undefined || batch.inFlight === null) return
+    const turn = event.data?.turn
+    if (!Number.isSafeInteger(turn)) return
+    let events
+    try {
+      events = turnEvents(session, turn, event.seq)
+    } catch {
+      return
+    }
+    if (events === undefined) return
+    const read = events.some((item) => item.type === 'user/message'
+      && (item.data?.source?.rpcId === batch.inFlight.requestId || messageText(item.data).includes(batch.inFlight.marker)))
+    if (!read) return
+    if (batch.safety !== null) clearTimeout(batch.safety)
+    batch.safety = null
+    batch.inFlight = null
+    if (batch.items.length > 0) void flushManagerReports(session.id)
+  }
+
   /** Read the events of one completed turn. */
   function turnEvents(session, turn, endSeq) {
     const events = session.ownEvents()
@@ -2182,6 +2286,7 @@ export function apply(ctx, rawConfig) {
   function onSessionEvent(session, event) {
     if (event?.type !== 'turn/end') return
     void advanceQueue(session, event).catch((error) => ctx.logger.warn(`collab-pair: advancing a queue failed: ${String(error)}`))
+    releaseManagerBatch(session, event)
     const inbound = remoteInbound.get(session.id)
     if (inbound !== undefined) {
       void handleRemoteTurnEnd(session, event, inbound)

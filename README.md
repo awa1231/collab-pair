@@ -64,6 +64,10 @@ The page only links, unlinks, and reports status. Goals, tasks, and acceptance s
 - Generated collaboration messages follow the `language` config (`zh` or `en`, default `zh`). Switch it in the page header (**Message language**) or with `/collab language en`. The command persists the config and reloads the plugin.
 - Built-in title prefixes follow `language`: `【项目经理】`/`【员工】` for zh, `[Manager]`/`[Worker]` for en. Custom `prefixManager`/`prefixWorker` values override the defaults; switching language re-prefixes linked titles on reload.
 
+## Report batching
+
+When a manager has **more than one active worker**, reports are collected for `batchWindowSeconds` (default 30) or until `batchMaxReports` (default 6), then delivered as one digest sorted blocked → partial → done. A digest is only followed by the next digest after the manager finishes that turn, so a slow manager is not flooded. A manager with a single worker keeps immediate reports. Set `reportBatching: false` to always deliver one message per report.
+
 ## Unattended runs
 
 Once a round is dispatched, the worker finishing wakes the manager automatically; the settings page does not need to stay open. For long projects:
@@ -246,6 +250,9 @@ The `collab-pair` row in `cordis.patch.yml`:
     autoNudge: true          # wake an idle manager when a worker stalls
     nudgeAfterMinutes: 20    # minutes of no progress before a reminder
     maxNudges: 3             # reminders per link before leaving it to a human
+    reportBatching: true     # digest reports when a manager has several workers
+    batchWindowSeconds: 30   # digest window
+    batchMaxReports: 6       # flush early at this many reports
     hubUrl: ''               # relay base URL; empty = local-only
     hubRoom: 'default'
     hubToken: ''
@@ -335,6 +342,10 @@ dsh plugin add dsh-collab-pair
 - 设置页跟随应用语言，包内自带中文和英文。
 - 对话里生成的消息由配置 `language` 决定（`zh` / `en`，默认 `zh`）。可在页面顶部「对话消息语言」切换，或用 `/collab language en`；命令会保存配置并重载插件。
 - 内置标题前缀跟随 `language`：中文 `【项目经理】`/`【员工】`，英文 `[Manager]`/`[Worker]`。自定义 `prefixManager`/`prefixWorker` 会覆盖默认；切换语言后重载会自动把已关联对话改成对应前缀。
+
+## 回报汇总
+
+一个项目经理有**多个员工**时，回报会先在 `batchWindowSeconds`（默认 30 秒）内收集，或达到 `batchMaxReports`（默认 6 条）时合并成一条汇总，按「阻塞 → 部分完成 → 完成」排序。经理处理完当前汇总后才会发下一条，避免慢经理被刷爆；只有一个员工时仍即时回报。设 `reportBatching: false` 可恢复每条单独投递。
 
 ## 挂机运行
 
@@ -514,6 +525,9 @@ collab_dispatch({ worker: "前端", task: "…" })
     autoNudge: true          # 员工停滞时唤醒空闲的项目经理
     nudgeAfterMinutes: 20    # 多久无推进后提醒（分钟）
     maxNudges: 3             # 每条关联最多提醒几次
+    reportBatching: true     # 多员工时合并回报
+    batchWindowSeconds: 30   # 汇总窗口
+    batchMaxReports: 6       # 达到条数提前汇总
     hubUrl: ''               # 中继地址；留空 = 只用本机
     hubRoom: 'default'
     hubToken: ''

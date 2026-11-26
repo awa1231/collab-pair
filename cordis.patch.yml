@@ -13,6 +13,9 @@
         autoNudge: true
         nudgeAfterMinutes: 20
         maxNudges: 3
+        reportBatching: true
+        batchWindowSeconds: 30
+        batchMaxReports: 6
         hubUrl: ''
         hubRoom: 'default'
         hubToken: ''
