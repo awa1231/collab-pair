@@ -106,7 +106,8 @@ DSH is local-first: the signed-in account identifies devices but does not relay 
 
 ### ntfy stability and limits
 
-- **Polling rhythm:** with no messages the ntfy poll waits about **2.5 s** before the next pull; when a poll returns messages it pulls the next batch immediately. Presence heartbeats are sent every **30 s**.
+- **Polling rhythm:** an idle ntfy poll runs every **10 s** by default (`ntfyIdlePollMs`, clamped to 2000–60000 ms); when a poll returns messages it pulls the next batch immediately. Presence heartbeats are sent every **30 s**. Two paired devices on the same public IP double the request pressure.
+- **429 backoff:** a 429 waits for `Retry-After` when present, otherwise backs off exponentially at 10 / 20 / 40 / 60 s (capped at 120 s). During the rate-limit window polls and presence are skipped; `relay get` exposes `rateLimitHits`, `rateLimitedUntil` (ISO or null) and `pollIntervalMs`.
 - **Free-tier risks:** ntfy.sh is a public server, messages are **not encrypted**, and the free tier has quotas/rate limits. A **429** (and other HTTP failures) increases `consecutiveFailures` and is shown in the UI's relay status.
 - **Self-test:** the live tests are skipped by default. Run the ordinary suite (the two ntfy tests show as skipped), or opt in explicitly:
   ```bash
@@ -441,7 +442,8 @@ DSH 是本地优先的：登录账号只用来识别设备，并不会在设备�
 
 ### ntfy 稳定性与限制
 
-- **轮询节奏**：没有消息时约 **2.5 秒**拉一次；一次拉取有消息就立即继续拉。presence 心跳每 **30 秒**发一次。
+- **轮询节奏**：空闲 ntfy 轮询默认每 **10 秒**一次（`ntfyIdlePollMs`，夹在 2000–60000 ms）；一次拉取有消息就立即继续拉。presence 心跳每 **30 秒**发一次。配对的两台设备若在同一个公网 IP 下，请求压力会翻倍。
+- **429 退避**：遇到 429 时优先按 `Retry-After` 等待；没有该头则按 10 / 20 / 40 / 60 秒指数退避（封顶 120 秒）。限流窗口内跳过轮询和 presence；`relay get` 暴露 `rateLimitHits`、`rateLimitedUntil`（ISO 或 null）和 `pollIntervalMs`。
 - **免费档风险**：ntfy.sh 是公共服务器，消息**不加密**，免费档有配额/限流。出现 **429** 等 HTTP 失败时 `consecutiveFailures` 会增加，界面中继状态会显示连续失败。
 - **如何自测**：网络用例默认跳过。普通全量会看到两条 ntfy 用例 skipped；要真连公网时显式打开：
   ```bash

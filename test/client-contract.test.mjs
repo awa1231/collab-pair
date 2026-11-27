@@ -52,6 +52,15 @@ function relayContractProblems(payload) {
   if (!('instance' in payload) || (payload.instance !== null && typeof payload.instance !== 'string')) {
     problems.push('instance must be a string or null')
   }
+  if (!('rateLimitHits' in payload) || !Number.isFinite(payload.rateLimitHits)) {
+    problems.push('rateLimitHits must be a finite number')
+  }
+  if (!('rateLimitedUntil' in payload) || !isIsoOrNull(payload.rateLimitedUntil)) {
+    problems.push('rateLimitedUntil must be an ISO string or null')
+  }
+  if (!('pollIntervalMs' in payload) || !Number.isFinite(payload.pollIntervalMs)) {
+    problems.push('pollIntervalMs must be a finite number')
+  }
   return problems
 }
 

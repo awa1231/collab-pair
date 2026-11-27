@@ -21,3 +21,4 @@
         hubToken: ''
         deviceName: ''
         relayMode: 'off'
+        ntfyIdlePollMs: 10000

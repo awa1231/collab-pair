@@ -217,6 +217,7 @@ window.__ModuleLoader__.load({
         simpleRoleWorker: '我是员工',
         simpleRoleNone: '未参与协作',
         simpleStatusLine: '{role} · 当前会话：{title}',
+        simpleRelayRateLimited: ' · 中继限流中',
         simpleActionLink: '关联员工',
         simpleActionDispatch: '派发任务',
         simpleActionReview: '验收回报',
@@ -259,6 +260,10 @@ window.__ModuleLoader__.load({
         relayLastSuccessLine: '最近成功轮询：{time}',
         relayFailureLine: '连续失败 {count} 次',
         relayFailureUnknown: '连续失败次数未知',
+        relayRateLimitLine: '限流：最近 30 分钟 {count} 次',
+        relayRateLimitUnknown: '限流：最近 30 分钟次数未知',
+        relayRateLimitUntil: '限流解除：{time}',
+        relayRateLimited: '限流等待中',
         relayNever: '从未',
         lastErrorLine: '最近错误：{detail}',
         relayStatusLine: '设备 {device} · 房间 {room}',
@@ -522,6 +527,7 @@ window.__ModuleLoader__.load({
         simpleRoleWorker: 'I am a worker',
         simpleRoleNone: 'Not in a collaboration',
         simpleStatusLine: '{role} · current conversation: {title}',
+        simpleRelayRateLimited: ' · relay rate limited',
         simpleActionLink: 'Link a worker',
         simpleActionDispatch: 'Dispatch a task',
         simpleActionReview: 'Review the report',
@@ -564,6 +570,10 @@ window.__ModuleLoader__.load({
         relayLastSuccessLine: 'Last successful poll: {time}',
         relayFailureLine: '{count} consecutive failures',
         relayFailureUnknown: 'Consecutive failures: unknown',
+        relayRateLimitLine: 'Rate limit: {count} hits in the last 30 minutes',
+        relayRateLimitUnknown: 'Rate limit: hit count unknown',
+        relayRateLimitUntil: 'Rate limit lifts: {time}',
+        relayRateLimited: 'Rate limited',
         relayNever: 'never',
         lastErrorLine: 'Last error: {detail}',
         relayStatusLine: 'Device {device} · room {room}',
@@ -1806,20 +1816,36 @@ window.__ModuleLoader__.load({
       const relayFailures = relayHasField('consecutiveFailures') && Number.isFinite(relayStatus.consecutiveFailures)
         ? relayStatus.consecutiveFailures
         : null
-      // connected=false, or three failures in a row, both mean the relay is not usable right now.
+      /** Cumulative rate-limit hits; null when the host does not report them. */
+      const relayRateLimitHits = relayHasField('rateLimitHits') && Number.isFinite(relayStatus.rateLimitHits)
+        ? relayStatus.rateLimitHits
+        : null
+      const relayRateLimitedUntilText = relayHasField('rateLimitedUntil') && typeof relayStatus.rateLimitedUntil === 'string' && relayStatus.rateLimitedUntil !== ''
+        ? relayStatus.rateLimitedUntil
+        : ''
+      const relayRateLimitedUntilMs = relayRateLimitedUntilText === '' ? Number.NaN : Date.parse(relayRateLimitedUntilText)
+      /** Inside the host's rate-limit window: the relay is waiting, not connected. */
+      const relayRateLimited = Number.isFinite(relayRateLimitedUntilMs) && relayRateLimitedUntilMs > Date.now()
+      // Rate limiting outranks both "connected" and the failure count: it is the actionable cause.
       const relayHealth = relayStatus === null
         ? 'unknown'
-        : relayFailures !== null && relayFailures >= RELAY_FAILURE_THRESHOLD
-          ? 'reconnecting'
-          : relayHasField('connected')
-            ? (relayStatus.connected === true ? 'connected' : 'reconnecting')
-            : 'unknown'
+        : relayRateLimited
+          ? 'rate-limited'
+          : relayFailures !== null && relayFailures >= RELAY_FAILURE_THRESHOLD
+            ? 'reconnecting'
+            : relayHasField('connected')
+              ? (relayStatus.connected === true ? 'connected' : 'reconnecting')
+              : 'unknown'
       const relayHealthLabel = relayHealth === 'connected'
         ? t('relayConnected')
-        : relayHealth === 'reconnecting' ? t('relayReconnecting') : t('relayUnknown')
+        : relayHealth === 'rate-limited'
+          ? t('relayRateLimited')
+          : relayHealth === 'reconnecting' ? t('relayReconnecting') : t('relayUnknown')
       const relayHealthColor = relayHealth === 'connected'
         ? 'var(--dsw-alias-state-success-primary)'
-        : relayHealth === 'reconnecting' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)'
+        : relayHealth === 'reconnecting' || relayHealth === 'rate-limited'
+          ? 'var(--dsw-alias-state-warn-primary)'
+          : 'var(--dsw-alias-label-secondary)'
       const relayLastSuccessAt = relayHasField('lastSuccessfulPollAt') && typeof relayStatus.lastSuccessfulPollAt === 'string' && relayStatus.lastSuccessfulPollAt !== ''
         ? relayStatus.lastSuccessfulPollAt
         : ''
@@ -1953,6 +1979,12 @@ window.__ModuleLoader__.load({
                 h('div', { style: S.muted }, relayFailures === null
                   ? t('relayFailureUnknown')
                   : t('relayFailureLine', { count: relayFailures })),
+                h('div', { style: relayRateLimited ? { ...S.muted, color: 'var(--dsw-alias-state-warn-primary)' } : S.muted }, relayRateLimitHits === null
+                  ? t('relayRateLimitUnknown')
+                  : t('relayRateLimitLine', { count: relayRateLimitHits })),
+                relayRateLimitedUntilText === ''
+                  ? null
+                  : h('div', { style: S.muted }, t('relayRateLimitUntil', { time: relayTimeText(relayRateLimitedUntilText) })),
                 h('div', {
                   style: relayErrorText === '' ? S.muted : { ...S.muted, color: 'var(--dsw-alias-state-warn-primary)' },
                 }, t('lastErrorLine', {
@@ -2778,7 +2810,7 @@ window.__ModuleLoader__.load({
         return h('div', { style: S.page },
           h('h2', { style: S.title }, t('title')),
           h('p', { style: S.hint }, t('simpleIntro')),
-          h('p', { style: S.muted }, t('simpleStatusLine', { role: simpleRoleLabel, title: simpleTitle })),
+          h('p', { style: S.muted }, `${t('simpleStatusLine', { role: simpleRoleLabel, title: simpleTitle })}${relayRateLimited ? t('simpleRelayRateLimited') : ''}`),
           h('div', { style: S.row },
             h('button', {
               type: 'button',

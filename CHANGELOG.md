@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.0
+
+> 2026-11-27 发布。针对 30 分钟 ntfy 稳定性 soak 暴露的限流问题：空闲轮询 2.5s → 10s（可配）、429 按 Retry-After 或指数退避（10/20/40/60s，封顶 120s）、限流窗口内跳过轮询与 presence、`relayStatus` 暴露 `rateLimitHits` / `rateLimitedUntil` / `pollIntervalMs`，界面显示「限流等待中」。回滚点：v1.8.2（npm）与 `dist/releases/dsh-collab-pair-1.8.2.tgz`。
+
+### ntfy 退避
+
+- 空闲轮询可配置：`ntfyIdlePollMs` 默认 **10000**，夹在 2000–60000 ms；无消息时按该间隔轮询，有消息立即续拉。
+- 429 处理：优先使用 `Retry-After`，否则按 10 / 20 / 40 / 60 秒指数退避（封顶 120 秒）；限流窗口内跳过轮询和 presence。
+- `relayStatus` 新增 `rateLimitHits`、`rateLimitedUntil`（ISO 或 null）、`pollIntervalMs`，供界面显示限流状态与实际轮询间隔。
+- 风险提示：公共 ntfy 同 IP 双端会使请求压力翻倍；默认间隔从 2.5 秒提高到 10 秒以降低 429。
+
 ## 1.8.2
 
 > 2026-11-27 发布。功能与 1.8.0/1.8.1 相同（前两个版本因 npm 暂存发布未上线，改以 1.8.2 发布）。内容：配对码跨设备（局域网自动发现 + ntfy 兜底）、配对后员工自动可见、阶段通过/打回与失败重试、设置页默认 3 控件简洁视图。回滚点：v1.7.0 tag 与 `dist/releases/dsh-collab-pair-1.7.0.tgz`。

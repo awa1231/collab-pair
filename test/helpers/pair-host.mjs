@@ -6,7 +6,7 @@
 import { apply } from '../../index.js'
 import { createFakeCtx } from './fake-ctx.mjs'
 
-export function createPairHost({ pairUdpPort, sessionId = 'session-pair' } = {}) {
+export function createPairHost({ pairUdpPort, sessionId = 'session-pair', config = {} } = {}) {
   const fake = createFakeCtx({ storage: 'none' })
   const realSetTimeout = globalThis.setTimeout
   const realSetInterval = globalThis.setInterval
@@ -21,7 +21,7 @@ export function createPairHost({ pairUdpPort, sessionId = 'session-pair' } = {})
     return timer
   }
   try {
-    apply(fake.ctx, pairUdpPort === undefined ? {} : { pairUdpPort })
+    apply(fake.ctx, { ...config, ...(pairUdpPort === undefined ? {} : { pairUdpPort }) })
   } finally {
     globalThis.setTimeout = realSetTimeout
     globalThis.setInterval = realSetInterval

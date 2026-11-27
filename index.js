@@ -54,10 +54,14 @@ const REMOTE_INBOUND_LIMIT = 20
 const DIGEST_ITEM_LIMIT = 50
 const PERSISTED_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const RELAY_CONNECTED_WINDOW_MS = 60000
+const NTFY_IDLE_POLL_MS = 10000
+const NTFY_BURST_POLL_MS = 2500
+const NTFY_BACKOFF_STEPS_MS = [10000, 20000, 40000, 60000, 120000]
+const NTFY_MAX_WAIT_MS = 120000
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.8.2'
+const ENGINE = 'collab-pair/1.9.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
@@ -109,6 +113,7 @@ function resolveConfig(raw) {
     hubToken: typeof value.hubToken === 'string' ? value.hubToken.trim() : '',
     deviceName: deviceText(value.deviceName),
     pairUdpPort: clampInt(value.pairUdpPort, 1, 65535, PAIR_UDP_PORT),
+    ntfyIdlePollMs: clampInt(value.ntfyIdlePollMs, 2000, 60000, NTFY_IDLE_POLL_MS),
     relayMode: value.relayMode === 'off' || value.relayMode === 'hub' || value.relayMode === 'ntfy'
       ? value.relayMode
       : (normalizeHubUrl(value.hubUrl) !== '' && typeof value.hubToken === 'string' && value.hubToken.trim() !== '' ? 'hub' : 'off'),
@@ -483,6 +488,25 @@ function deliveryFailure(error) {
 /** ISO time for tool output, tolerant of bad stored values. */
 function isoTime(value) {
   return typeof value === 'number' && Number.isFinite(value) ? new Date(value).toISOString() : null
+}
+
+/** Parse `Retry-After` (seconds or HTTP date) into a wait in ms; 0 if unusable. */
+function retryAfterMs(header, now = Date.now()) {
+  if (typeof header !== 'string') return 0
+  const value = header.trim()
+  if (value === '') return 0
+  if (/^\d+(?:\.\d+)?$/.test(value)) {
+    const seconds = Number(value)
+    return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : 0
+  }
+  const at = Date.parse(value)
+  return Number.isFinite(at) && at > now ? at - now : 0
+}
+
+/** Exponential retry-after fallback: 10s, 20s, 40s, 60s, then the 120s cap. */
+function ntfyBackoffDelay(level) {
+  const index = Math.min(Math.max(level, 0), NTFY_BACKOFF_STEPS_MS.length - 1)
+  return NTFY_BACKOFF_STEPS_MS[index]
 }
 
 /**
@@ -892,6 +916,10 @@ export function apply(ctx, rawConfig) {
   let remoteLastPollAt = 0
   let remoteConsecutiveFailures = 0
   let remoteNtfyCursor = ''
+  let ntfyRateLimitHits = 0
+  let ntfyRateLimitedUntil = 0
+  let ntfyBackoffLevel = 0
+  let ntfyNoMessageStreak = 0
   const ntfyParts = new Map()
   const outboxTimers = new Map()
   const outboxRuns = new Map()
@@ -1598,6 +1626,10 @@ export function apply(ctx, rawConfig) {
   /** Broadcast this device's registered aliases to the paired peer (best effort). */
   async function sendPairPresence() {
     if (!alive || pairState === null || !relayConfigured()) return
+    if (cfg.relayMode === 'ntfy' && Date.now() < ntfyRateLimitedUntil) {
+      ctx.logger.info(`collab-pair: skipping pair presence during ntfy rate-limit window (hits=${ntfyRateLimitHits})`)
+      return
+    }
     const aliases = [...remoteAliases.values()].map((record) => record.alias).slice(0, 50)
     try {
       await sendRemote('*', 'presence', { device: cfg.deviceName, aliases, at: Date.now() })
@@ -2379,6 +2411,9 @@ export function apply(ctx, rawConfig) {
       protocol: remoteProtocol === 0 ? null : remoteProtocol,
       instance: remoteInstance === '' ? null : remoteInstance,
       cursor: cfg.relayMode === 'ntfy' ? (remoteNtfyCursor || null) : remoteCursor,
+      rateLimitHits: ntfyRateLimitHits,
+      rateLimitedUntil: ntfyRateLimitedUntil === 0 ? null : isoTime(ntfyRateLimitedUntil),
+      pollIntervalMs: cfg.ntfyIdlePollMs,
     }
   }
 
@@ -2561,16 +2596,37 @@ export function apply(ctx, rawConfig) {
     void handleRemoteMessage(envelope).catch((error) => ctx.logger.warn(`collab-pair: handling an ntfy message failed: ${String(error)}`))
   }
 
-  /** Poll the free ntfy relay once. */
+  /** Poll the free ntfy relay once, with idle backoff and 429 windows. */
   async function ntfyPollOnce() {
+    const now = Date.now()
+    if (now < ntfyRateLimitedUntil) {
+      const wait = ntfyRateLimitedUntil - now
+      ctx.logger.info(`collab-pair: ntfy rate-limit window active; skipping poll for ${Math.ceil(wait / 1000)}s`)
+      await new Promise((resolve) => setTimeout(resolve, wait))
+      return
+    }
     const since = remoteNtfyCursor === '' ? '10m' : remoteNtfyCursor
     const url = `https://ntfy.sh/${encodeURIComponent(ntfyTopic())}/json?poll=1&since=${encodeURIComponent(since)}`
     const response = await fetch(url, { signal: AbortSignal.timeout(25000) })
+    if (response.status === 429) {
+      const retryAfter = retryAfterMs(response.headers?.get?.('retry-after'))
+      const base = retryAfter > 0 ? retryAfter : ntfyBackoffDelay(ntfyBackoffLevel)
+      const wait = Math.min(Math.max(base, 1000), NTFY_MAX_WAIT_MS)
+      ntfyRateLimitHits += 1
+      ntfyRateLimitedUntil = Date.now() + wait
+      ntfyBackoffLevel = Math.min(ntfyBackoffLevel + 1, NTFY_BACKOFF_STEPS_MS.length - 1)
+      remoteLastError = `ntfy 限流 429（等待 ${Math.ceil(wait / 1000)} 秒）`
+      ctx.logger.warn(`collab-pair: ntfy poll rate limited (429); hits=${ntfyRateLimitHits}; waiting ${wait}ms${retryAfter > 0 ? ' (Retry-After)' : ''}`)
+      await new Promise((resolve) => setTimeout(resolve, wait))
+      return
+    }
     if (!response.ok) throw new Error(`ntfy 轮询失败：HTTP ${response.status}`)
     const text = await response.text()
     remoteLastPollAt = Date.now()
     remoteLastError = null
     remoteConsecutiveFailures = 0
+    ntfyBackoffLevel = 0
+    ntfyRateLimitedUntil = 0
     let advanced = false
     for (const line of text.split('\n')) {
       if (line.trim() === '') continue
@@ -2585,8 +2641,15 @@ export function apply(ctx, rawConfig) {
       advanced = true
       ntfyIngest(event.message)
     }
-    if (advanced) await saveRemoteCursor()
-    if (!advanced) await new Promise((resolve) => setTimeout(resolve, 2500))
+    if (advanced) {
+      ntfyNoMessageStreak = 0
+      await saveRemoteCursor()
+      return
+    }
+    ntfyNoMessageStreak += 1
+    // First empty poll (or first after a message) confirms no backlog, then idle.
+    const delay = ntfyNoMessageStreak === 1 ? NTFY_BURST_POLL_MS : cfg.ntfyIdlePollMs
+    await new Promise((resolve) => setTimeout(resolve, delay))
   }
 
   /** Poll the configured relay and dispatch incoming envelopes. */
