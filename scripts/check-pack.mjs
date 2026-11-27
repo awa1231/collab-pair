@@ -1,0 +1,124 @@
+#!/usr/bin/env node
+// Inspect what `npm pack --dry-run --json` would publish and assert the
+// manifest. This never creates a tarball and never talks to the registry.
+//
+// PM decision for 1.7.0: accept 11 entries = 10 content files + package.json.
+// Keep icon.svg and CHANGELOG.md; do not shrink the payload just to reach 10.
+//
+// Usage: node scripts/check-pack.mjs
+// Env:   COLLAB_PACK_DIR=/path/to/package (defaults to publish/, then source/)
+
+import { execSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const sourceDir = join(here, '..')
+const candidates = [
+  process.env.COLLAB_PACK_DIR,
+  join(sourceDir, '..', 'publish', 'dsh-collab-pair'),
+  sourceDir,
+].filter((candidate) => typeof candidate === 'string' && candidate !== '')
+const packDir = candidates.find((candidate) => existsSync(join(candidate, 'package.json')))
+
+if (packDir === undefined) {
+  console.error('check-pack: no package.json found in candidates:')
+  for (const candidate of candidates) console.error(` - ${candidate}`)
+  process.exit(1)
+}
+
+let stdout
+try {
+  stdout = execSync('npm pack --dry-run --json --ignore-scripts', {
+    cwd: packDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 8 * 1024 * 1024,
+  })
+} catch (error) {
+  console.error(`check-pack: npm pack failed in ${packDir}`)
+  if (error.stdout) console.error(String(error.stdout))
+  if (error.stderr) console.error(String(error.stderr))
+  process.exit(1)
+}
+
+const text = stdout ?? ''
+const start = text.indexOf('[')
+const end = text.lastIndexOf(']')
+if (start < 0 || end < start) {
+  console.error('check-pack: npm pack --json did not return a JSON array')
+  console.error(text)
+  process.exit(1)
+}
+
+let report
+try {
+  report = JSON.parse(text.slice(start, end + 1))
+} catch (error) {
+  console.error(`check-pack: cannot parse npm pack JSON: ${String(error)}`)
+  console.error(text)
+  process.exit(1)
+}
+
+const entry = Array.isArray(report) ? report[0] : undefined
+const files = Array.isArray(entry?.files) ? entry.files.map((file) => String(file.path)) : []
+const content = files.filter((file) => file !== 'package.json')
+const pkg = JSON.parse(readFileSync(join(packDir, 'package.json'), 'utf8'))
+const problems = []
+
+const CONTENT_EXPECTED = 10
+const TOTAL_EXPECTED = CONTENT_EXPECTED + 1 // package.json
+const EXPECTED_CONTENT = [
+  'CHANGELOG.md',
+  'LICENSE',
+  'README.md',
+  'client.js',
+  'cordis.patch.yml',
+  'hub.js',
+  'icon.svg',
+  'index.js',
+  'locale/en.json',
+  'locale/zh.json',
+].sort()
+
+if (files.length !== TOTAL_EXPECTED) {
+  problems.push(`expected ${TOTAL_EXPECTED} entries (${CONTENT_EXPECTED} content + package.json), got ${files.length}`)
+}
+if (!files.includes('package.json')) {
+  problems.push('missing package.json entry (npm always packs the manifest)')
+}
+if (content.length !== CONTENT_EXPECTED) {
+  problems.push(`expected ${CONTENT_EXPECTED} content files, got ${content.length}`)
+}
+const actualContent = [...content].sort()
+if (JSON.stringify(actualContent) !== JSON.stringify(EXPECTED_CONTENT)) {
+  problems.push(`content file set mismatch; expected ${JSON.stringify(EXPECTED_CONTENT)}, got ${JSON.stringify(actualContent)}`)
+}
+for (const required of ['hub.js', 'LICENSE', 'CHANGELOG.md']) {
+  if (!content.includes(required)) problems.push(`missing required file: ${required}`)
+}
+if (files.some((file) => file.endsWith('.tgz'))) {
+  problems.push('tarball files must never be packed into the package')
+}
+const publishPackage = basename(packDir) === 'dsh-collab-pair'
+if (publishPackage) {
+  if (pkg.name !== 'dsh-collab-pair') problems.push(`publish package name must be dsh-collab-pair (got ${String(pkg.name)})`)
+  if (pkg.private === true) problems.push('publish package.json must not be private')
+  if (pkg.scripts?.prepack !== undefined) problems.push('publish package.json must not contain scripts.prepack')
+} else {
+  console.log(`check-pack: inspecting source package at ${packDir} (publish package not found)`)
+}
+
+if (problems.length > 0) {
+  console.error(`check-pack: FAIL (${problems.length} problem(s)) in ${packDir}`)
+  for (const problem of problems) console.error(` - ${problem}`)
+  console.error('actual entries:')
+  for (const file of files) console.error(`   ${file}`)
+  process.exit(1)
+}
+
+console.log(`check-pack: OK ${files.length} entries = ${content.length} content files + package.json`)
+console.log('check-pack: entries:')
+for (const file of files) console.log(`  ${file}`)
+console.log('check-pack: required files present (hub.js, LICENSE, CHANGELOG.md); no *.tgz')

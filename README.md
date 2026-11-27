@@ -10,7 +10,7 @@
 dsh plugin add dsh-collab-pair
 ```
 
-Or install `dsh-collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collaboration pair**. The settings UI ships English and Chinese and follows the app language.
+Or install `dsh-collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collab To-do**. The settings UI ships English and Chinese and follows the app language.
 
 **The plugin only links conversations.** Goals, task breakdown, and acceptance criteria stay with the project manager; the plugin never asks for them again.
 
@@ -28,7 +28,7 @@ Manager receives a collaboration report → next round for that worker, or colla
 
 ## Visual settings page
 
-**Settings → Collaboration pair**, top to bottom:
+**Settings → Collab To-do**, top to bottom:
 
 1. **Working conversation** — the conversation to act on (defaults to the open one).
 2. **Current conversation · <title>** — this conversation's own links and status first:
@@ -73,7 +73,7 @@ When a manager has **more than one active worker**, reports are collected for `b
 Once a round is dispatched, the worker finishing wakes the manager automatically; the settings page does not need to stay open. For long projects:
 
 - `autoNudge` (default on) wakes an idle manager when a worker makes no progress for `nudgeAfterMinutes` (default 20), up to `maxNudges` times (default 3), then leaves it to a human.
-- A failed relay to the manager is retried once after a minute.
+- A failed relay is queued in the persistent outbox and retried at 1s / 5s / 30s / 2m / 10m; after the fifth retry it is marked `failed` and surfaced in the `delivery` view.
 - Links survive plugin reloads and DSH restarts; a cold session is resumed when it needs the next message.
 
 Set `autoNudge: false` to disable reminders.
@@ -82,11 +82,12 @@ Set `autoNudge: false` to disable reminders.
 
 DSH is local-first: the signed-in account identifies devices but does not relay messages between them, so the plugin ships a tiny relay hub and connects **out** to it. That works across networks with a tunnel, and no inbound port is needed on worker devices.
 
-On one machine or a small VPS (the hub keeps recent messages in memory only):
+Run the hub on one machine or a small VPS. The token is now **mandatory and explicit**: pass a random secret of at least 8 characters (or set `COLLAB_HUB_TOKEN`); missing, empty, `"true"` or a shorter token prints usage and exits non-zero. The hub listens on `127.0.0.1` by default, prints only the **SHA-256 fingerprint** of the token (never the token itself), and logs its `instance` / `protocol: 2` at startup.
 
 ```bash
 node node_modules/dsh-collab-pair/hub.js --port 8787 --token <long-random-secret>
-# expose it with HTTPS, e.g.
+# local-only by default; to accept other devices bind explicitly and put TLS in front:
+node node_modules/dsh-collab-pair/hub.js --port 8787 --host 0.0.0.0 --token <long-random-secret>
 cloudflared tunnel --url http://127.0.0.1:8787
 ```
 
@@ -114,14 +115,17 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 The manager dispatches through the hub; the worker device prompts its local conversation, captures the final reply at turn end, and sends it back. `collab_done` / `collab_unlink` notify the remote device as well.
 
-Security: the token is a shared secret for the room; anyone holding it can deliver prompts to devices in that room. Use a long random token, HTTPS (a tunnel), and a dedicated room. The hub keeps messages in memory only (15 minutes, 1000 per room) and is not a durable queue.
+Security: the token is a shared secret for the room; anyone holding it can deliver prompts to devices in that room. Use a long random token, HTTPS (a tunnel), and a dedicated room. The hub keeps recent messages in memory only: **15 minutes / 1000 messages / 4 MB per room**, with a 256 KB per-request body limit (an oversized body returns **413**); it is not a durable queue. A hub restart or lost connection is detected by `instance`: the client re-aligns its cursor automatically after the hub comes back. **No manual cache clear or config change is needed.**
+
+Delivery is **at-least-once, not exactly-once**. Both dispatch and report paths use a persistent outbox with retries at 1s / 5s / 30s / 2m / 10m; after the fifth retry an item is marked `failed`. Duplicate delivery is possible, so treat the same `requestId` defensively.
 
 If a tunnel is inconvenient, choose **Free public relay (ntfy.sh)** in the Settings card: no account and no deployment. The topic is derived from room + token; messages go through ntfy.sh in 4 KB chunks (the free tier allows about 250 publishes per day per IP). Use a long random token; this is not end-to-end encrypted.
 
-**`127.0.0.1` / `localhost` only works on the machine running the hub.** On every other device use the hub's LAN IP (same network, with the firewall port open) or the HTTPS tunnel URL. `hub.js` prints its LAN addresses at startup. Before relying on a relay, open `<hub-url>/v1/health` from the other device and press **Test connection** in the Settings card.
+**`127.0.0.1` / `localhost` only works on the machine running the hub.** That is also the hub's default bind address: other devices cannot connect until you start it with `--host 0.0.0.0` (open the firewall port) or expose it through an HTTPS tunnel. LAN addresses are printed only when the hub is bound to `0.0.0.0`. Before relying on a relay, open `<hub-url>/v1/health` from the other device; it returns `{ ok, service, protocol, instance }` and no room count. Then press **Test connection** in the Settings card.
 
 Cross-device checklist:
 
+- the hub was started with an explicit token (≥ 8 chars) and, for other devices, `--host 0.0.0.0` plus HTTPS;
 - the other device can open `<hub-url>/v1/health`;
 - both devices use the same `hubRoom` and `hubToken`, with **distinct** `deviceName`s;
 - the worker device registered its alias, and the manager linked that device + alias;
@@ -197,14 +201,16 @@ For an existing conversation, call `collab_sessions` to get its id, then `collab
 | `collab_link` | anyone | Link a worker; `role=worker` makes the current conversation the worker; `peer="new"` creates one; `mode` picks temporary/permanent; `project` names the project |
 | `collab_worker_create` | manager | Create a new worker conversation (name, preset/model), linked automatically; can dispatch the first round |
 | `collab_remote` | anyone | Cross-device: `alias` registers this conversation on the worker device; `link` binds a remote device/alias on the manager device |
-| `collab_stage` | manager | Stage queue: add/list/start/complete stages; `complete` dispatches the next one automatically |
+| `collab_stage` | manager | Stage queue: add/list/start/complete stages; `complete` dispatches the next one automatically; `list` rows include `summary` (empty string until finished) |
 | `collab_dispatch` | manager | Dispatch one round; `worker` selects the worker (optional with a single worker), `acceptance` optional |
 | `collab_report` | worker | Report `summary` / `status`(done\|partial\|blocked) / `details` / `next` |
-| `collab_status` | anyone | A manager sees every worker's progress; a worker sees its manager and pending task |
+| `collab_status` | anyone | A manager sees every worker's progress; a worker sees its manager and pending task; result includes the `delivery` view |
 | `collab_configure` | manager | Set a worker's agent preset or model; without arguments it lists available presets |
 | `collab_project` | manager | Set the project name shared by this manager's workers |
 | `collab_done` | manager | Finish one worker (or `all=true`); temporary links unbind automatically |
 | `collab_unlink` | both | Remove a link; a manager uses `worker` or `all`, a worker leaves its own |
+
+`collab_status` and the tasks board now include a **`delivery` view** (`state` / `attempts` / `lastError` / `nextRetryAt` / `lastAttemptAt`), so “waiting for report” and “delivery unconfirmed” are distinguishable.
 
 ## `/collab` command
 
@@ -221,7 +227,7 @@ The settings page uses it; it can also be typed manually:
 /collab remote {"action":"link","device":"laptop","worker":"frontend"}
 /collab stage {"action":"add","title":"阶段一","prompt":"…"}
 /collab queue {"action":"add","title":"第一步","prompt":"…"}
-/collab relay {"action":"set","mode":"ntfy","hubRoom":"my-project","hubToken":"…"}
+/collab relay {"action":"set","relayMode":"ntfy","hubRoom":"my-project","hubToken":"…"}
 /collab configure {"worker":"session-…","preset":"ptc"}
 /collab configure {"worker":"session-…","provider":"deepseek-account","model":"deepseek-flash"}
 /collab dispatch {"worker":"session-…","task":"…","acceptance":"…"}
@@ -236,6 +242,8 @@ The settings page uses it; it can also be typed manually:
 ## Configuration
 
 The `collab-pair` row in `cordis.patch.yml`:
+
+`relayMode` is the canonical key (`off` / `hub` / `ntfy`). `/collab relay` accepts both `relayMode` and `mode`; `mode` is kept only as a compatibility alias.
 
 ```yaml
 - id: collab-pair
@@ -255,9 +263,9 @@ The `collab-pair` row in `cordis.patch.yml`:
     batchMaxReports: 6       # flush early at this many reports
     hubUrl: ''               # relay base URL; empty = local-only
     hubRoom: 'default'
-    hubToken: ''
+    hubToken: ''             # required for hub mode; >= 8 chars, never echoed back
     deviceName: ''           # defaults to the host name
-    relayMode: 'off'         # off | hub | ntfy
+    relayMode: 'off'         # canonical: off | hub | ntfy; /collab relay also accepts mode
     addPrefix: true          # add the title prefix to linked conversations
     prefixManager: '【项目经理】'
     prefixWorker: '【员工】'
@@ -267,12 +275,19 @@ The `collab-pair` row in `cordis.patch.yml`:
 
 One record per worker lives in `$DSH_HOME/storages/collab_pair.json` (storage-domain `collab_pair`, table `links`). Links survive plugin reloads and DSH restarts; without the storage service the plugin falls back to memory and `collab_status.storage` reports `memory`.
 
+Cross-device delivery state also persists in the `collab_pair_remote` domain (`state` table): link outbox up to **20** items per link, remote outbox **20**, remote inbound **20**, and manager digest **50** items. All of it is pruned after **7 days** (`PERSISTED_TTL_MS`), and unfinished queues are restored at startup. The retry schedule is 1s / 5s / 30s / 2m / 10m; after the fifth retry the item is marked `failed`.
+
 ## Limits
 
 - A worker conversation belongs to one collaboration at a time; a manager can own several workers.
 - Rounds are unlimited by default (`maxRounds: 0`); set a positive number to cap each worker.
 - A conversation cannot be both manager and worker.
 - Cross-device runs require `hubUrl` + `hubToken` on both devices (the signed-in account is not a message relay).
+- Hub request bodies are capped at 256 KB; an oversized body returns **413** (not 400).
+- The hub rate-limits clients at about **120 requests/minute**; over the limit it returns **429**. `/v1/health` is public and not rate-limited.
+- Delivery is **at-least-once**, not exactly-once: retries and reconnects can duplicate a message, so handle the same `requestId` defensively.
+- Not implemented in 1.7.0: durable cross-device ack persistence, and splitting `index.js` into modules (planned for 1.8).
+- `/v1/health` returns `{ ok, service, protocol, instance }`; it no longer exposes a room count.
 - Worker conversations need a configured model (new conversations inherit the deployment default).
 - Relayed results arrive as user messages in the manager conversation, with a report header and round marker. The generated text follows `language`; tool descriptions and internal error messages are Chinese in this release.
 - With a PTC preset the worker calls `collab_report` inside `run_code`; the plugin still reads the structured report.
@@ -293,7 +308,7 @@ One record per worker lives in `$DSH_HOME/storages/collab_pair.json` (storage-do
 dsh plugin add dsh-collab-pair
 ```
 
-或在 DSH 的插件管理里用包名 `dsh-collab-pair` 安装。安装后刷新页面，在 **设置 → 双对话协作** 打开。界面中英文跟随应用语言。
+或在 DSH 的插件管理里用包名 `dsh-collab-pair` 安装。安装后刷新页面，在 **设置 → 协作待办** 打开。界面中英文跟随应用语言。
 
 **插件只做一件事：把员工对话关联到项目经理对话。** 目标、任务拆解、验收标准都由项目经理在对话里掌握，插件不重复收集。
 
@@ -352,7 +367,7 @@ dsh plugin add dsh-collab-pair
 派发一轮后，员工完成会自动唤醒项目经理，设置页不需要一直开着。长时间项目还有：
 
 - `autoNudge`（默认开启）：员工长时间无推进时唤醒空闲的项目经理，间隔 `nudgeAfterMinutes`（默认 20 分钟），最多 `maxNudges` 次（默认 3），之后留给人工处理。
-- 回传项目经理失败会在 1 分钟后自动重试一次。
+- 回传失败会进入持久 outbox，按 1s / 5s / 30s / 2m / 10m 重试；第 5 次重试后标记 `failed`，并显示在 `delivery` 视图里。
 - 关联在插件重载、DSH 重启后自动恢复；需要下一条消息时会恢复冷会话。
 
 不需要提醒时设 `autoNudge: false`。
@@ -361,11 +376,12 @@ dsh plugin add dsh-collab-pair
 
 DSH 是本地优先的：登录账号只用来识别设备，并不会在设备之间转发消息。所以插件自带一个很小的中继 hub，各设备**向外连接**它。配合内网穿透即可跨网络使用，员工设备不需要开放入站端口。
 
-在一台机器或小 VPS 上启动 hub（消息只存内存）：
+在一台机器或小 VPS 上启动 hub。**token 现在必须显式提供且至少 8 个字符**（或设置 `COLLAB_HUB_TOKEN`）：缺失、空字符串、`"true"` 或短于 8 位都会打印 usage 并非零退出。默认只绑定 `127.0.0.1`；启动日志只打印 token 的 **SHA-256 指纹**（不再打印原文），并打印 `instance` / `protocol: 2`。
 
 ```bash
 node node_modules/dsh-collab-pair/hub.js --port 8787 --token <足够长的随机密钥>
-# 再用 HTTPS 暴露，例如
+# 默认只允许本机；要让其他设备连接，显式绑定并加 TLS：
+node node_modules/dsh-collab-pair/hub.js --port 8787 --host 0.0.0.0 --token <足够长的随机密钥>
 cloudflared tunnel --url http://127.0.0.1:8787
 ```
 
@@ -393,14 +409,17 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 经理通过 hub 派发；员工设备在本机对话里执行，回合结束时抓取最终回复并发回。`collab_done` / `collab_unlink` 也会通知远端设备。
 
-安全：token 是整个房间的共享密钥，持有它的人可以向该房间的设备投递提示词。请用足够长的随机 token、HTTPS（隧道）和专用房间。hub 只在内存里保留 15 分钟 / 每房间最多 1000 条消息，不是持久队列。
+安全：token 是整个房间的共享密钥，持有它的人可以向该房间的设备投递提示词。请用足够长的随机 token、HTTPS（隧道）和专用房间。hub 只在内存里保留最近消息：**15 分钟 / 每房间 1000 条 / 4 MB**，单次请求体上限 256 KB（超限返回 **413**），不是持久队列。hub 重启或失联会通过 `instance` 检测，客户端自动重新对齐游标，**无需人工清缓存或改配置**。
+
+投递语义是 **at-least-once（至少一次），不是 exactly-once**：派发与回报都走持久 outbox，按 1s / 5s / 30s / 2m / 10m 重试，第 5 次重试后标记 `failed`；因此可能重复投递，请按同一个 `requestId` 做防御。
 
 如果内网穿透不方便，可在设置卡片里选 **免费公共中继（ntfy.sh）**：不用账号、不用部署。topic 由 room + token 派生；消息以 4 KB 分片经过 ntfy.sh（免费额度约每 IP 每天 250 次发布）。请用足够长的随机 token；这不是端到端加密。
 
-**`127.0.0.1` / `localhost` 只对运行 hub 的那台机器有效。** 其他设备要填 hub 所在机器的局域网 IP（同一网络、防火墙放行端口）或 HTTPS 隧道地址；`hub.js` 启动时会打印局域网地址。正式使用前，从另一台设备打开 `<hub 地址>/v1/health`，并在设置卡片里点「测试连接」。
+**`127.0.0.1` / `localhost` 只对运行 hub 的那台机器有效，这也是 hub 的默认绑定地址。** 其他设备要连接时，必须显式用 `--host 0.0.0.0` 启动（并放行防火墙端口），或通过 HTTPS 隧道暴露；只有绑定 `0.0.0.0` 时才会打印局域网地址。正式使用前，从另一台设备打开 `<hub 地址>/v1/health`；它返回 `{ ok, service, protocol, instance }`，不再返回房间数。然后在设置卡片里点「测试连接」。
 
 跨设备检查清单：
 
+- hub 用显式 token（≥ 8 位）启动；其他设备需要 `--host 0.0.0.0` + HTTPS；
 - 另一台设备能打开 `<hub 地址>/v1/health`；
 - 两台设备的 `hubRoom`、`hubToken` 相同，`deviceName` **不同**；
 - 员工设备已注册别名，经理设备关联了该设备 + 别名；
@@ -472,14 +491,16 @@ collab_dispatch({ worker: "前端", task: "…" })
 | `collab_link` | 任何人 | 关联员工；`role=worker` 表示当前对话成为对方的员工；`peer="new"` 新建；`mode` 选临时/永久；`project` 指定项目名 |
 | `collab_worker_create` | 项目经理 | 新建员工对话（可命名、设预设/模型），默认自动关联，可顺便派发第一轮 |
 | `collab_remote` | 任何人 | 跨设备：员工设备用 `alias` 注册对话；经理设备用 `link` 绑定远端设备/别名 |
-| `collab_stage` | 项目经理 | 阶段队列：add/list/start/complete；`complete` 会自动派发下一阶段 |
+| `collab_stage` | 项目经理 | 阶段队列：add/list/start/complete；`complete` 会自动派发下一阶段；`list` 返回的每个阶段带 `summary`（未完成为空字符串） |
 | `collab_dispatch` | 项目经理 | 派发一轮；`worker` 指定员工（只有一个时可省略），`acceptance` 可选 |
 | `collab_report` | 员工 | 汇报 `summary` / `status`(done\|partial\|blocked) / `details` / `next` |
-| `collab_status` | 任何人 | 经理看所有员工进度；员工看自己的经理与待办 |
+| `collab_status` | 任何人 | 经理看所有员工进度；员工看自己的经理与待办；返回里带 `delivery` 投递视图 |
 | `collab_configure` | 项目经理 | 设置某个员工的 agent 预设或模型；不传参数时列出可用预设 |
 | `collab_project` | 项目经理 | 设置该经理的员工所属的项目名 |
 | `collab_done` | 项目经理 | 结束某个员工；临时关联会自动解绑；`all=true` 结束全部 |
 | `collab_unlink` | 双方 | 删除关联；经理用 `worker` 或 `all`，员工解除自己 |
+
+`collab_status` 与任务看板现在都带 **`delivery` 投递视图**（`state` / `attempts` / `lastError` / `nextRetryAt` / `lastAttemptAt`），可以区分「等待回报」和「投递未确认」。
 
 ## `/collab` 命令
 
@@ -496,7 +517,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 /collab remote {"action":"link","device":"laptop","worker":"frontend"}
 /collab stage {"action":"add","title":"阶段一","prompt":"…"}
 /collab queue {"action":"add","title":"第一步","prompt":"…"}
-/collab relay {"action":"set","mode":"ntfy","hubRoom":"my-project","hubToken":"…"}
+/collab relay {"action":"set","relayMode":"ntfy","hubRoom":"my-project","hubToken":"…"}
 /collab configure {"worker":"session-…","preset":"ptc"}
 /collab configure {"worker":"session-…","provider":"deepseek-account","model":"deepseek-flash"}
 /collab dispatch {"worker":"session-…","task":"…","acceptance":"…"}
@@ -511,6 +532,8 @@ collab_dispatch({ worker: "前端", task: "…" })
 ## 配置
 
 `cordis.patch.yml` 的 `collab-pair` 行：
+
+`relayMode` 是规范键（`off` / `hub` / `ntfy`）；`/collab relay` 同时接受 `relayMode` 与 `mode`，其中 `mode` 仅作兼容别名保留。
 
 ```yaml
 - id: collab-pair
@@ -530,9 +553,9 @@ collab_dispatch({ worker: "前端", task: "…" })
     batchMaxReports: 6       # 达到条数提前汇总
     hubUrl: ''               # 中继地址；留空 = 只用本机
     hubRoom: 'default'
-    hubToken: ''
+    hubToken: ''             # hub 模式必填；≥ 8 位，不会回显
     deviceName: ''           # 默认取主机名
-    relayMode: 'off'         # off | hub | ntfy
+    relayMode: 'off'         # 规范键：off | hub | ntfy；/collab relay 也接受 mode 别名
     addPrefix: true          # 是否给关联对话加标题前缀
     prefixManager: '【项目经理】'
     prefixWorker: '【员工】'
@@ -542,12 +565,19 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 每个员工一条记录，存在 `$DSH_HOME/storages/collab_pair.json`（storage-domain 的 `collab_pair` 域，表 `links`）。插件重载、DSH 重启后自动恢复；存储不可用时退回内存模式，`collab_status` 的 `storage` 字段会显示 `memory`。
 
+跨设备投递状态也持久化在 `collab_pair_remote` 域（`state` 表）：每个 link 的 outbox 上限 **20**、远端 outbox **20**、remote inbound **20**、manager digest **50**；统一 **7 天 TTL**（`PERSISTED_TTL_MS`），未完成队列在启动时恢复。重试间隔为 1s / 5s / 30s / 2m / 10m，第 5 次重试后标记 `failed`。
+
 ## 限制
 
 - 员工对话同时只能属于一个协作；项目经理可以关联多个员工。
 - 默认不限制轮次（`maxRounds: 0`）；填正数才会给每个员工设上限。
 - 一个对话不能同时是项目经理和员工。
 - 跨设备需要两台设备都配置 `hubUrl` + `hubToken`（登录账号本身不转发消息）。
+- hub 请求体上限 256 KB，超限返回 **413**（不是 400）。
+- hub 有限流，约 **120 请求/分钟**，超限返回 **429**；`/v1/health` 公开且不限流。
+- 投递语义是 **at-least-once（至少一次），不是 exactly-once**：重试/重连可能重复投递，请按同一个 `requestId` 防御。
+- 1.7.0 未实现：跨设备 ack 持久化；`index.js` 模块化拆分（列入 1.8）。
+- `/v1/health` 返回 `{ ok, service, protocol, instance }`，不再返回房间数。
 - 员工对话需要已配置模型（新建对话继承部署默认模型）。
 - 回传以用户消息形式进入项目经理对话（带【协作回报】标题与轮次标记）。生成文本跟随 `language`；工具描述与内部错误信息本版本仍为中文。
 - 员工用 PTC 预设时 `collab_report` 会在 `run_code` 里调用，插件仍能读到结构化汇报。

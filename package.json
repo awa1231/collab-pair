@@ -1,15 +1,15 @@
-﻿{
+{
   "name": "dsh-collab-pair",
-  "version": "1.6.0",
-  "description": "For large projects: link a project-manager conversation with local or remote workers across devices (temporary or permanent), dispatch each round from the manager, relay results automatically, pre-write a stage queue that advances when a stage completes, and manage it all from a visual Settings page and a conversation context menu. Includes a relay hub and a free ntfy.sh transport for cross-device runs.",
+  "version": "1.7.0",
   "type": "module",
+  "description": "For large projects: link a project-manager conversation with local or remote workers across devices (temporary or permanent), dispatch each round from the manager, relay results automatically, pre-write a stage queue that advances when a stage completes, and manage it all from a visual Settings page and a conversation context menu. Includes a relay hub and a free ntfy.sh transport for cross-device runs.",
   "license": "MIT",
   "author": "awa1231",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/awa1231/dsh-collab-pair.git"
   },
-  "homepage": "https://www.npmjs.com/package/dsh-collab-pair",
+  "homepage": "https://github.com/awa1231/dsh-collab-pair#readme",
   "bugs": {
     "url": "https://github.com/awa1231/dsh-collab-pair/issues"
   },
@@ -21,9 +21,6 @@
     "multi-agent",
     "project-manager"
   ],
-  "engines": {
-    "dsh": ">=0.2.2-rc.1"
-  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -38,8 +35,13 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.2-rc.1"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

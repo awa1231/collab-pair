@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.7.0
+
+> 2026-11-27 发布。重点：送达不再静默丢（hub epoch 重对齐 + 本地/远端/汇总三级持久 outbox）、界面状态可信（时间戳/过期提示/门控/可观测中继）、工程底座补齐（32 用例、CI、版本单一来源、一键 preflight）。回滚点：v1.6.0 tag 与 `dist/releases/dsh-collab-pair-1.6.0.tgz`。
+
+### 送达可靠性
+
+- hub 启动生成 `instance` 与 `protocol: 2`，`/v1/head` 与 `/v1/poll` 都返回实例；客户端持久化 `{instance, cursor}`，实例变化时丢弃旧游标并重新对齐，修复 hub 重启后的静默断流（P0-1）。
+- 中继轮询改为**处理成功后再推进 cursor**；检测到 `id > cursor + 1` 时记录 gap 并重新检查 `/v1/head`，不再先推进后处理导致单条消息永久跳过（P1-10）。
+- 本地回报改用持久 outbox：`requestId` 幂等、指数退避（1s/5s/30s/2m/10m）、上限 5 次后标记失败、插件启动扫描重发；投递成功后才清 pending，失败可在状态中看到（P0-3）。
+- 远端链路同样落盘：`remote_outbox` 持久化 dispatch / report / done / error 的重试（远端 report 并入 link outbox），删除旧的单次 60 秒内存重试；`remote_inbound` 落盘并在启动时恢复，digest 改为按 manager 的持久队列（`digest:<managerId>`）且 `forget` 前先强制 flush link outbox；outbox 超过重试上限置为 failed 并保留最后一次错误（A2）。
+- hub 请求体超限返回 **413**（Content-Length 预检/读取累计超限；其它错误保持 400）。
+- hub 安全默认收紧：token 必须显式提供且至少 8 字符、日志只打印 SHA-256 指纹、默认绑定 `127.0.0.1`（LAN 需显式 `--host 0.0.0.0`）、端口/host/token 参数校验。
+- `relayStatus` 增加最近成功轮询、连续失败次数、连接窗口判断，并暴露 `protocol` / `instance`；设置页显示「已连接 / 断开·重连中」而不是只升不降。
+- `collab_status` 与看板返回 `delivery` 视图（投递中/失败、尝试次数、错误详情），把「等待回报」和「投递未确认」分开显示。
+
+### 界面
+
+- 看板显示「读取于 HH:mm:ss」，超过 60 秒标记「可能过期」；窗口重新可见时轻量重读，不再出现半实时半过期的状态（B1）。
+- 阶段队列「开始 / 完成」接入真实门控：上一轮未回报、已有 active 阶段、前一个阶段未完成时禁用并给出原因（B2）。
+- i18n 收口：清理「标签：值」硬编码冒号拼接、英文界面残留中文、未引用的 i18n 键（B3）。
+- 跨设备卡片补充中继可观测性与风险提示：hub 内存 15 分钟上限、ntfy 非端到端加密、长报告可能丢、`127.0.0.1` 只对本机有效（B4）。
+- `collab_stage action=list` 的 stage 视图补 `summary`（未完成阶段为 `""`，不再让界面渲染缺失字段）；看板的 stage 记录也保持 summary 为字符串。
+
+### 工程
+
+- 测试底座：`test/hub.test.mjs`（鉴权/房间/顺序/413/TTL/重启实例）、`test/sync.test.mjs`（幂等/缺文件/id 重写/--check 脏净；干净单树 checkout 自动 skip）、`test/plugin.test.mjs`（假 ctx 装配与 storage 回退）、`test/version.test.mjs`（不一致数据非零退出、单树自动布局）、`test/client-contract.test.mjs`（4 条界面契约：看板/relay/delivery/stage view）；`test/index.mjs` 已全部引入，全量 32 用例。
+- CI 单树化：`.github/workflows/ci.yml` 只跑语法、`node --test test/`、`check-version`、`check-pack`；**移除跨树 sync 依赖**（干净 runner 没有 publish 兄弟目录），Node 20/24 与 `engines.node >=20` 一致。
+- 一键 preflight：`scripts/preflight.mjs` / `npm run preflight` 顺序执行语法 → 测试 → check-version → check-pack → 本机 sync --check；没有 publish 树时明确提示「本机专用，已跳过」而不是崩溃。
+- 可追溯：`package.json.version` 为唯一真源，`sync.mjs` 生成发布包元数据并支持 `--check`；`scripts/check-version.mjs` 校验 A/B/C + ENGINE + CHANGELOG + 同名 tgz（干净单树 checkout 自动按 A=B=C 检查）；`scripts/check-pack.mjs` 断言 10 个内容文件 + package.json、含 hub.js/LICENSE/CHANGELOG、无 `*.tgz`。
+- 发布流程：`PUBLISH.md` 重写为「流程 + 校验清单 + 回滚」，不再写死版本/登录状态；明确 `..\..\publish\sync.mjs` 的 C 仓库路径、`git push`/`npm publish` 两个人工授权卡口、tag + 上一个 tgz 的回滚方式；历史 20 个 `.tgz` 归档到 `publish/dist/releases/`。
+- 文档与元数据：A 树补 `LICENSE` / `CHANGELOG.md`，README 取发布版并统一设置页名称为「协作待办 / Collab To-do」；A 的 `package.json` 增加 `test` / `check` / `pack:check` / `preflight`，发布物仍不带 `prepack`。
+- 界面契约测试：已交付 `test/client-contract.test.mjs`（4 用例，由 `test/index.mjs` 引入）：看板字段、relay 状态、delivery 视图、stage view summary，以及「字段被改名时检查器必须报错」的反向断言。
+
 ## 1.6.0
 
 - Report batching for managers with several workers: reports are collected for 30s (or 6 reports) and delivered as one digest, blocked first; the next digest waits until the manager finishes the previous one. A single-worker manager still gets immediate reports.

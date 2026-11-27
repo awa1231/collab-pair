@@ -38,12 +38,23 @@ const REMOTE_DOMAIN = {
 }
 const ACTIVE = 'active'
 const DONE = 'done'
+// Retained-link state: collab_unlink keeps a record when its outbox cannot be
+// flushed, hides it from active views, and deletes it after delivery. Stored
+// link records from older versions may still carry this value (normalize keeps it).
 const STOPPED = 'stopped'
 const REPORTS = new Set(['done', 'partial', 'blocked'])
+const OUTBOX_RETRY_DELAYS_MS = [1000, 5000, 30000, 120000, 600000]
+/** Total delivery attempts: the first try plus the five retry delays above. */
+const OUTBOX_MAX_ATTEMPTS = OUTBOX_RETRY_DELAYS_MS.length + 1
+const OUTBOX_ITEM_LIMIT = 20
+const REMOTE_INBOUND_LIMIT = 20
+const DIGEST_ITEM_LIMIT = 50
+const PERSISTED_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const RELAY_CONNECTED_WINDOW_MS = 60000
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.6.0'
+const ENGINE = 'collab-pair/1.7.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
@@ -564,20 +575,30 @@ export function apply(ctx, rawConfig) {
   /** workerId -> linkId, only while that worker link is active. */
   const byWorker = new Map()
   const relays = new Map()
-  const reportBatches = new Map()
+  const digestBatches = new Map()
   const toolExecutors = {}
   let storageState = 'pending'
   let storageError = null
   const remoteAliases = new Map()
   const remoteInbound = new Map()
+  let remoteOutbox = []
+  let remoteOutboxDirty = false
+  let remoteOutboxTimer
+  let remoteOutboxRun = null
+  let remoteInboundDirty = false
   const queues = new Map()
-  let remoteState = 'pending'
   let remoteCursor = 0
+  let remoteInstance = ''
+  let remoteProtocol = 0
+  let remoteAligned = false
+  let remoteCursorRestored = false
   let remoteLastError = null
   let remoteLastPollAt = 0
+  let remoteConsecutiveFailures = 0
   let remoteNtfyCursor = ''
   const ntfyParts = new Map()
-  let remoteDomain = null
+  const outboxTimers = new Map()
+  const outboxRuns = new Map()
   const remoteReady = openRemoteStorage()
 
   const domainReady = openStorage()
@@ -615,16 +636,23 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => () => {
     alive = false
     if (watchdogTimer !== undefined) clearInterval(watchdogTimer)
-    for (const batch of reportBatches.values()) {
+    for (const timer of outboxTimers.values()) clearTimeout(timer)
+    outboxTimers.clear()
+    if (remoteOutboxTimer !== undefined) clearTimeout(remoteOutboxTimer)
+    for (const batch of digestBatches.values()) {
       if (batch.timer !== null) clearTimeout(batch.timer)
       if (batch.safety !== null) clearTimeout(batch.safety)
     }
   })
   if (cfg.autoNudge) watchdogTimer = setInterval(() => { void runWatchdog() }, 60000)
   setTimeout(() => { void recoverPendingLinks() }, 5000)
+  setTimeout(() => { if (alive) void recoverRemoteInbound() }, 5500)
   setTimeout(() => { void backfillProjects() }, 3000)
   setTimeout(() => { void relocalizePrefixes() }, 4000)
   setTimeout(() => { if (alive) void recoverQueues() }, 6000)
+  setTimeout(() => { if (alive) void recoverOutbox() }, 6500)
+  setTimeout(() => { if (alive) void recoverRemoteOutbox() }, 7000)
+  setTimeout(() => { if (alive) void recoverDigestBatches() }, 7500)
   setTimeout(() => { if (alive) void remoteLoop() }, 2000)
 
   registerTools()
@@ -691,6 +719,7 @@ export function apply(ctx, rawConfig) {
       pending: normalizePending(value.pending),
       lastReport: value.lastReport !== null && typeof value.lastReport === 'object' ? value.lastReport : null,
       history: Array.isArray(value.history) ? value.history.slice(-cfg.maxHistory) : [],
+      outbox: normalizeOutbox(value.outbox),
       stages: normalizeStages(value.stages),
       nudges: Number.isSafeInteger(value.nudges) && value.nudges >= 0 ? value.nudges : 0,
       ...(typeof value.lastNudgeAt === 'number' ? { lastNudgeAt: value.lastNudgeAt } : {}),
@@ -703,6 +732,7 @@ export function apply(ctx, rawConfig) {
       updatedAt: Number.isFinite(value.updatedAt) ? value.updatedAt : Date.now(),
       ...(typeof value.closedAt === 'number' ? { closedAt: value.closedAt } : {}),
       ...(typeof value.finalSummary === 'string' ? { finalSummary: value.finalSummary } : {}),
+      ...(value.retireAfterDelivery === true ? { retireAfterDelivery: true } : {}),
     }
   }
 
@@ -756,6 +786,32 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** Fill missing fields on a persisted outbox item (delivery payload kept verbatim). */
+  function normalizeOutbox(value) {
+    if (!Array.isArray(value)) return []
+    const items = []
+    for (const item of value.slice(-OUTBOX_ITEM_LIMIT)) {
+      if (item === null || typeof item !== 'object') continue
+      const requestId = typeof item.requestId === 'string' ? item.requestId : ''
+      const kind = typeof item.kind === 'string' && item.kind !== '' ? item.kind : 'report'
+      const text = typeof item.payload?.text === 'string' ? item.payload.text : ''
+      if (requestId === '' || text === '') continue
+      const createdAt = Number.isFinite(item.createdAt) ? item.createdAt : Date.now()
+      if (Date.now() - createdAt > PERSISTED_TTL_MS) continue
+      const attemptedAt = typeof item.payload?.attemptedAt === 'number' ? item.payload.attemptedAt : undefined
+      items.push({
+        requestId,
+        kind,
+        payload: { text, ...(attemptedAt === undefined ? {} : { attemptedAt }) },
+        attempts: Number.isSafeInteger(item.attempts) && item.attempts >= 0 ? item.attempts : 0,
+        nextRetryAt: Number.isFinite(item.nextRetryAt) ? item.nextRetryAt : null,
+        lastError: typeof item.lastError === 'string' ? item.lastError : '',
+        createdAt,
+      })
+    }
+    return items
+  }
+
   /** Persist one link record; a storage failure never breaks the live loop. */
   async function persist(link) {
     const domain = await ensureStorage()
@@ -773,21 +829,45 @@ export function apply(ctx, rawConfig) {
   async function openRemoteStorage() {
     const facility = ctx.get('storageDomain')
     if (facility === undefined) {
-      remoteState = 'memory'
       return undefined
     }
     try {
       const domain = await facility.open(REMOTE_DOMAIN)
       for (const [key, value] of domain.table('aliases').entries()) adoptAlias(key, value)
       for (const [key, value] of domain.table('state').entries()) {
-        if (key === 'cursor' && Number.isSafeInteger(value?.cursor) && value.cursor >= 0) remoteCursor = value.cursor
+        if (key === 'cursor' && Number.isSafeInteger(value?.cursor) && value.cursor >= 0) {
+          remoteCursor = value.cursor
+          remoteCursorRestored = true
+          if (typeof value.instance === 'string' && value.instance !== '') remoteInstance = value.instance
+          if (Number.isInteger(value.protocol) && value.protocol > 0) remoteProtocol = value.protocol
+        }
         if (key === 'ntfy_cursor' && typeof value?.id === 'string') remoteNtfyCursor = value.id
+        if (key === 'remote_outbox') {
+          const rawCount = Array.isArray(value?.items) ? value.items.length : 0
+          remoteOutbox = normalizeRemoteOutbox(value)
+          if (remoteOutbox.length !== rawCount) remoteOutboxDirty = true
+        }
+        if (key === 'remote_inbound') {
+          const rawCount = value?.items !== null && typeof value?.items === 'object' ? Object.keys(value.items).length : 0
+          remoteInbound.clear()
+          for (const [sessionId, inbound] of normalizeRemoteInbound(value)) remoteInbound.set(sessionId, inbound)
+          if (remoteInbound.size !== rawCount) remoteInboundDirty = true
+        }
+        if (typeof key === 'string' && key.startsWith('digest:')) {
+          const managerId = key.slice('digest:'.length)
+          const record = normalizeDigestRecord(value)
+          if (managerId !== '') {
+            if (Date.now() - record.createdAt > PERSISTED_TTL_MS) {
+              // Keep an empty shell so the startup scan deletes the stale key.
+              digestBatches.set(managerId, { ...record, items: [], timer: null, inFlight: null, safety: null })
+            } else if (record.items.length > 0) {
+              digestBatches.set(managerId, { ...record, timer: null, inFlight: null, safety: null })
+            }
+          }
+        }
       }
-      remoteDomain = domain
-      remoteState = 'ready'
       return domain
     } catch (error) {
-      remoteState = 'memory'
       ctx.logger.warn(`collab-pair: remote storage is unavailable; aliases are kept in memory: ${String(error)}`)
       return undefined
     }
@@ -832,10 +912,326 @@ export function apply(ctx, rawConfig) {
     const domain = await remoteReady.catch(() => undefined)
     if (domain === undefined) return
     try {
-      await domain.table('state').put('cursor', { cursor: remoteCursor, updatedAt: Date.now() })
+      await domain.table('state').put('cursor', { instance: remoteInstance, cursor: remoteCursor, protocol: remoteProtocol, updatedAt: Date.now() })
       if (remoteNtfyCursor !== '') await domain.table('state').put('ntfy_cursor', { id: remoteNtfyCursor, updatedAt: Date.now() })
     } catch (error) {
       ctx.logger.warn(`collab-pair: saving the relay cursor failed: ${String(error)}`)
+    }
+  }
+
+  /** Validate the persisted cross-device outbox (`remote_outbox`). */
+  function normalizeRemoteOutbox(value) {
+    const items = []
+    for (const item of Array.isArray(value?.items) ? value.items.slice(-OUTBOX_ITEM_LIMIT) : []) {
+      if (item === null || typeof item !== 'object') continue
+      if (typeof item.requestId !== 'string' || item.requestId === '') continue
+      if (typeof item.to !== 'string' || item.to === '') continue
+      if (typeof item.type !== 'string' || item.type === '') continue
+      const createdAt = Number.isFinite(item.createdAt) ? item.createdAt : Date.now()
+      if (Date.now() - createdAt > PERSISTED_TTL_MS) continue
+      items.push({
+        requestId: item.requestId,
+        kind: typeof item.kind === 'string' && item.kind !== '' ? item.kind : `remote-${item.type}`,
+        to: item.to,
+        type: item.type,
+        payload: item.payload === undefined ? null : item.payload,
+        attempts: Number.isSafeInteger(item.attempts) && item.attempts >= 0 ? item.attempts : 0,
+        nextRetryAt: Number.isFinite(item.nextRetryAt) ? item.nextRetryAt : null,
+        lastError: typeof item.lastError === 'string' ? item.lastError : '',
+        createdAt,
+      })
+    }
+    return items
+  }
+
+  /** Validate the persisted remote inbound table (`remote_inbound`). */
+  function normalizeRemoteInbound(value) {
+    const items = value?.items
+    if (items === null || typeof items !== 'object') return []
+    const rows = []
+    for (const [sessionId, inbound] of Object.entries(items)) {
+      if (typeof sessionId !== 'string' || sessionId === '') continue
+      if (inbound === null || typeof inbound !== 'object') continue
+      if (typeof inbound.linkId !== 'string' || inbound.linkId === '') continue
+      if (typeof inbound.requestId !== 'string' || inbound.requestId === '') continue
+      if (!Number.isSafeInteger(inbound.round) || inbound.round < 1) continue
+      if (typeof inbound.managerDevice !== 'string' || inbound.managerDevice === '') continue
+      const dispatchedAt = Number.isFinite(inbound.dispatchedAt) ? inbound.dispatchedAt : Date.now()
+      if (Date.now() - dispatchedAt > PERSISTED_TTL_MS) continue
+      rows.push([sessionId, {
+        linkId: inbound.linkId,
+        round: inbound.round,
+        requestId: inbound.requestId,
+        managerDevice: inbound.managerDevice,
+        managerName: typeof inbound.managerName === 'string' && inbound.managerName !== '' ? inbound.managerName : inbound.managerDevice,
+        alias: typeof inbound.alias === 'string' ? inbound.alias : '',
+        dispatchedAt,
+      }])
+    }
+    rows.sort((left, right) => right[1].dispatchedAt - left[1].dispatchedAt)
+    return rows.slice(0, REMOTE_INBOUND_LIMIT)
+  }
+
+  /** Validate one persisted manager digest queue (`digest:<managerId>`). */
+  function normalizeDigestRecord(value) {
+    const items = []
+    for (const item of Array.isArray(value?.items) ? value.items.slice(-DIGEST_ITEM_LIMIT) : []) {
+      if (item === null || typeof item !== 'object') continue
+      if (typeof item.linkId !== 'string' || item.linkId === '') continue
+      items.push({
+        id: typeof item.id === 'string' && item.id !== '' ? item.id : `dg-${randomUUID().slice(0, 8)}`,
+        linkId: item.linkId,
+        workerTitle: typeof item.workerTitle === 'string' ? item.workerTitle : '',
+        round: Number.isSafeInteger(item.round) ? item.round : 0,
+        status: typeof item.status === 'string' ? item.status : 'unreported',
+        statusLabel: typeof item.statusLabel === 'string' ? item.statusLabel : '',
+        summary: typeof item.summary === 'string' ? item.summary : '',
+        next: typeof item.next === 'string' ? item.next : '',
+      })
+    }
+    return {
+      items,
+      attempts: Number.isSafeInteger(value?.attempts) && value.attempts >= 0 ? value.attempts : 0,
+      nextRetryAt: Number.isFinite(value?.nextRetryAt) ? value.nextRetryAt : 0,
+      lastError: typeof value?.lastError === 'string' ? value.lastError : '',
+      createdAt: Number.isFinite(value?.createdAt) ? value.createdAt : Date.now(),
+      updatedAt: Number.isFinite(value?.updatedAt) ? value.updatedAt : Date.now(),
+    }
+  }
+
+  /** Persist the cross-device outbox; an empty queue removes the row. */
+  async function persistRemoteOutbox() {
+    const domain = await remoteReady.catch(() => undefined)
+    if (domain === undefined) return
+    try {
+      if (remoteOutbox.length === 0) await domain.table('state').delete('remote_outbox')
+      else await domain.table('state').put('remote_outbox', { items: JSON.parse(JSON.stringify(remoteOutbox)), updatedAt: Date.now() })
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: persisting the remote outbox failed: ${String(error)}`)
+    }
+  }
+
+  /** Remember one inbound dispatch, bounded to the newest 20 sessions. */
+  function rememberRemoteInbound(sessionId, inbound) {
+    remoteInbound.set(sessionId, inbound)
+    if (remoteInbound.size <= REMOTE_INBOUND_LIMIT) return
+    const oldest = [...remoteInbound.entries()].sort((left, right) => left[1].dispatchedAt - right[1].dispatchedAt)
+    while (remoteInbound.size > REMOTE_INBOUND_LIMIT) {
+      const entry = oldest.shift()
+      if (entry !== undefined) remoteInbound.delete(entry[0])
+    }
+  }
+
+  /** Persist the remote inbound table; an empty table removes the row. */
+  async function persistRemoteInbound() {
+    const domain = await remoteReady.catch(() => undefined)
+    if (domain === undefined) return
+    try {
+      if (remoteInbound.size === 0) await domain.table('state').delete('remote_inbound')
+      else await domain.table('state').put('remote_inbound', { items: Object.fromEntries(remoteInbound), updatedAt: Date.now() })
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: persisting remote inbound state failed: ${String(error)}`)
+    }
+  }
+
+  /** Persist one manager digest queue; an empty queue removes the row. */
+  async function persistDigestBatch(managerId) {
+    const record = digestBatches.get(managerId)
+    const domain = await remoteReady.catch(() => undefined)
+    if (domain === undefined) return
+    try {
+      if (record === undefined || record.items.length === 0) await domain.table('state').delete(`digest:${managerId}`)
+      else {
+        await domain.table('state').put(`digest:${managerId}`, {
+          items: JSON.parse(JSON.stringify(record.items)),
+          attempts: record.attempts,
+          nextRetryAt: record.nextRetryAt,
+          lastError: record.lastError,
+          createdAt: record.createdAt,
+          updatedAt: Date.now(),
+        })
+      }
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: persisting the digest queue for ${managerId} failed: ${String(error)}`)
+    }
+  }
+
+  /** Add or replace one cross-device outbox item (the failed try is already counted). */
+  function enqueueRemoteOutbox({ requestId, kind, to, type, payload, error, attempts, nextRetryAt }) {
+    const kept = remoteOutbox.filter((item) => item.requestId !== requestId)
+    kept.push({
+      requestId,
+      kind: kind ?? `remote-${type}`,
+      to,
+      type,
+      payload: payload === undefined ? null : payload,
+      attempts: Number.isSafeInteger(attempts) && attempts >= 0 ? attempts : 1,
+      nextRetryAt: Number.isFinite(nextRetryAt) ? nextRetryAt : Date.now(),
+      lastError: typeof error === 'string' ? error : '',
+      createdAt: Date.now(),
+    })
+    remoteOutbox = kept.slice(-OUTBOX_ITEM_LIMIT)
+    return remoteOutbox[remoteOutbox.length - 1]
+  }
+
+  function clearRemoteOutboxTimer() {
+    if (remoteOutboxTimer === undefined) return
+    clearTimeout(remoteOutboxTimer)
+    remoteOutboxTimer = undefined
+  }
+
+  /** Schedule the earliest due cross-device outbox retry. */
+  function scheduleRemoteOutbox() {
+    clearRemoteOutboxTimer()
+    if (!alive) return
+    const pending = remoteOutbox.filter((item) => item.nextRetryAt !== null)
+    if (pending.length === 0) return
+    const due = Math.min(...pending.map((item) => (Number.isFinite(item.nextRetryAt) ? item.nextRetryAt : Date.now())))
+    remoteOutboxTimer = setTimeout(() => {
+      remoteOutboxTimer = undefined
+      if (!alive) return
+      void flushRemoteOutbox()
+    }, Math.max(0, due - Date.now()))
+    if (typeof remoteOutboxTimer.unref === 'function') remoteOutboxTimer.unref()
+  }
+
+  /** Try one cross-device outbox item once. */
+  async function attemptRemoteOutboxItem(item) {
+    try {
+      await sendRemote(item.to, item.type, item.payload)
+      return true
+    } catch (error) {
+      item.attempts += 1
+      item.lastError = clip(error instanceof Error ? error.message : String(error), 500)
+      item.nextRetryAt = item.attempts >= OUTBOX_MAX_ATTEMPTS ? null : Date.now() + OUTBOX_RETRY_DELAYS_MS[item.attempts - 1]
+      return false
+    }
+  }
+
+  async function flushRemoteOutboxOnce() {
+    if (!alive) return
+    clearRemoteOutboxTimer()
+    const items = [...remoteOutbox].sort((left, right) => left.createdAt - right.createdAt)
+    for (const item of items) {
+      if (!remoteOutbox.some((entry) => entry.requestId === item.requestId)) continue
+      if (item.nextRetryAt === null) continue
+      if (Number.isFinite(item.nextRetryAt) && item.nextRetryAt > Date.now()) break
+      const delivered = await attemptRemoteOutboxItem(item)
+      if (delivered) {
+        remoteOutbox = remoteOutbox.filter((entry) => entry.requestId !== item.requestId)
+        ctx.logger.info(`collab-pair: remote ${item.type} to ${item.to} delivered after retry (${item.requestId})`)
+      } else {
+        ctx.logger.warn(`collab-pair: remote ${item.type} to ${item.to} still failing (attempt ${item.attempts}/${OUTBOX_MAX_ATTEMPTS}): ${item.lastError}`)
+      }
+      await persistRemoteOutbox()
+      if (!delivered) {
+        scheduleRemoteOutbox()
+        return
+      }
+    }
+    scheduleRemoteOutbox()
+  }
+
+  /** Serialize cross-device outbox flushes so a message is not sent twice. */
+  function flushRemoteOutbox() {
+    const run = () => flushRemoteOutboxOnce()
+    const next = (remoteOutboxRun ?? Promise.resolve()).then(run, run).catch((error) => {
+      ctx.logger.warn(`collab-pair: remote outbox flush failed: ${String(error)}`)
+    })
+    remoteOutboxRun = next
+    void next.finally(() => {
+      if (remoteOutboxRun === next) remoteOutboxRun = null
+    })
+    return next
+  }
+
+  /** Startup scan: resend due cross-device messages and schedule the rest. */
+  async function recoverRemoteOutbox() {
+    if (!alive) return
+    await remoteReady.catch(() => undefined)
+    const now = Date.now()
+    let changed = remoteOutboxDirty
+    const kept = remoteOutbox
+      .filter((item) => !Number.isFinite(item.createdAt) || now - item.createdAt <= PERSISTED_TTL_MS)
+      .slice(-OUTBOX_ITEM_LIMIT)
+    if (kept.length !== remoteOutbox.length) {
+      remoteOutbox = kept
+      changed = true
+    }
+    if (changed) {
+      remoteOutboxDirty = false
+      await persistRemoteOutbox()
+    }
+    const due = remoteOutbox.some((item) => item.nextRetryAt !== null
+      && (!Number.isFinite(item.nextRetryAt) || item.nextRetryAt <= Date.now()))
+    if (due) await flushRemoteOutbox()
+    else scheduleRemoteOutbox()
+  }
+
+  /**
+   * sendRemote that never loses a message: on failure the envelope is written
+   * to the persisted cross-device outbox and retried with the same backoff as
+   * the local delivery outbox.
+   */
+  async function sendRemoteReliable(to, type, payload, options = {}) {
+    const requestId = typeof options.requestId === 'string' && options.requestId !== ''
+      ? options.requestId
+      : `cp-remote-${type}-${Date.now()}-${randomUUID().slice(0, 6)}`
+    try {
+      await sendRemote(to, type, payload)
+      if (remoteOutbox.some((item) => item.requestId === requestId)) {
+        remoteOutbox = remoteOutbox.filter((item) => item.requestId !== requestId)
+        await persistRemoteOutbox()
+        scheduleRemoteOutbox()
+      }
+      return { ok: true }
+    } catch (error) {
+      const detail = clip(error instanceof Error ? error.message : String(error), 500)
+      // The failed direct send is attempt #1; the next try follows the first delay.
+      const attempts = 1
+      const nextRetryAt = attempts >= OUTBOX_MAX_ATTEMPTS ? null : Date.now() + OUTBOX_RETRY_DELAYS_MS[attempts - 1]
+      enqueueRemoteOutbox({ requestId, kind: options.kind ?? `remote-${type}`, to, type, payload, error: detail, attempts, nextRetryAt })
+      await persistRemoteOutbox()
+      scheduleRemoteOutbox()
+      ctx.logger.warn(`collab-pair: remote ${type} to ${to} failed; queued for retry (${requestId}): ${detail}`)
+      return { ok: false, queued: true, requestId, error: detail }
+    }
+  }
+
+  /** Startup scan for a remote dispatch whose turn ended while we were down. */
+  async function recoverRemoteInbound() {
+    if (!alive) return
+    await remoteReady.catch(() => undefined)
+    let changed = remoteInboundDirty
+    for (const [sessionId, inbound] of [...remoteInbound]) {
+      if (Date.now() - inbound.dispatchedAt > PERSISTED_TTL_MS) {
+        remoteInbound.delete(sessionId)
+        changed = true
+      }
+    }
+    if (changed) {
+      remoteInboundDirty = false
+      await persistRemoteInbound()
+    }
+    for (const [sessionId, inbound] of [...remoteInbound]) {
+      if (!alive) return
+      const session = ctx.sessions.get(sessionId)
+      if (session === undefined) continue
+      const all = session.ownEvents()
+      for (let index = all.length - 1; index >= 0; index--) {
+        const event = all[index]
+        if (event.type !== 'turn/end') continue
+        let scoped
+        try {
+          scoped = turnEvents(session, event.data?.turn, event.seq)
+        } catch {
+          scoped = undefined
+        }
+        if (scoped === undefined) continue
+        if (!claimedBy(scoped, inbound)) continue
+        await handleRemoteTurnEnd(session, event, inbound)
+        break
+      }
     }
   }
 
@@ -1108,15 +1504,22 @@ export function apply(ctx, rawConfig) {
 
   /** Client-safe view of the relay configuration and its last poll. */
   function relayStatus() {
+    const connected = remoteLastPollAt > 0 && Date.now() - remoteLastPollAt <= RELAY_CONNECTED_WINDOW_MS
     return {
+      // `relayMode` is canonical; `mode` is kept only as a compatibility alias.
+      relayMode: cfg.relayMode,
       mode: cfg.relayMode,
       device: cfg.deviceName,
       room: cfg.hubRoom,
       hubUrl: cfg.hubUrl,
       hasToken: cfg.hubToken !== '',
-      connected: remoteLastPollAt > 0,
+      connected,
       lastPollAt: remoteLastPollAt === 0 ? null : isoTime(remoteLastPollAt),
+      lastSuccessfulPollAt: remoteLastPollAt === 0 ? null : isoTime(remoteLastPollAt),
+      consecutiveFailures: remoteConsecutiveFailures,
       lastError: remoteLastError,
+      protocol: remoteProtocol === 0 ? null : remoteProtocol,
+      instance: remoteInstance === '' ? null : remoteInstance,
       cursor: cfg.relayMode === 'ntfy' ? (remoteNtfyCursor || null) : remoteCursor,
     }
   }
@@ -1155,29 +1558,95 @@ export function apply(ctx, rawConfig) {
     })
   }
 
+  /** The hub instance id from one response, or '' for an older hub. */
+  function relayInstanceOf(body) {
+    return body !== null && typeof body === 'object' && typeof body.instance === 'string' ? body.instance : ''
+  }
+
+  /**
+   * Reconcile the local cursor with the hub's head: a restarted hub has a new
+   * instance and its ids restart at 0, so a cursor from another instance is
+   * meaningless and must be discarded.
+   */
+  async function alignHubCursor(reason) {
+    const previousInstance = remoteInstance
+    const head = await hubFetch(`/v1/head?room=${encodeURIComponent(cfg.hubRoom)}`)
+    const headInstance = relayInstanceOf(head)
+    const headCursor = Number.isSafeInteger(head.cursor) && head.cursor >= 0 ? head.cursor : 0
+    if (Number.isInteger(head.protocol) && head.protocol > 0) remoteProtocol = head.protocol
+    if (headInstance !== '' && previousInstance !== '' && headInstance !== previousInstance) {
+      ctx.logger.info(`collab-pair: relay instance changed from ${previousInstance} to ${headInstance}; discarding cursor ${remoteCursor} and re-aligning via /v1/head`)
+    }
+    if (headInstance === '') {
+      // Older hub without epochs: keep the restored cursor; a first run starts at head.
+      if (!remoteCursorRestored) remoteCursor = headCursor
+    } else if (remoteInstance === '') {
+      // State written before epochs existed cannot be trusted across a restart.
+      remoteCursor = remoteCursorRestored ? 0 : headCursor
+      remoteInstance = headInstance
+    } else if (remoteInstance !== headInstance) {
+      remoteCursor = 0
+      remoteInstance = headInstance
+    }
+    remoteAligned = true
+    await saveRemoteCursor()
+    ctx.logger.info(`collab-pair: relay cursor aligned (${reason}); instance=${remoteInstance || 'legacy'} cursor=${remoteCursor}`)
+  }
+
   /** One long-poll round against the self-hosted hub. */
   async function hubPollOnce() {
-    if (remoteCursor === 0) {
-      const head = await hubFetch(`/v1/head?room=${encodeURIComponent(cfg.hubRoom)}`)
-      remoteCursor = Number.isSafeInteger(head.cursor) ? head.cursor : 0
-      await saveRemoteCursor()
+    // A failed poll usually means the hub went away or restarted; ask /v1/head
+    // before the next long-poll so a new epoch is noticed without waiting for
+    // the 15-second poll timeout.
+    if (!remoteAligned || remoteConsecutiveFailures > 0) {
+      await alignHubCursor(remoteAligned ? 'after-poll-failure' : 'initial')
     }
+    remoteAligned = true
     const query = `?room=${encodeURIComponent(cfg.hubRoom)}&device=${encodeURIComponent(cfg.deviceName)}&since=${remoteCursor}`
     const result = await hubFetch(`/v1/poll${query}`)
     remoteLastPollAt = Date.now()
     remoteLastError = null
-    let advanced = false
+    remoteConsecutiveFailures = 0
+    if (Number.isInteger(result.protocol) && result.protocol > 0) remoteProtocol = result.protocol
+    const pollInstance = relayInstanceOf(result)
+    if (pollInstance !== '' && pollInstance !== remoteInstance) {
+      ctx.logger.info(`collab-pair: relay instance changed from ${remoteInstance || '(none)'} to ${pollInstance}; discarding cursor ${remoteCursor} and re-aligning via /v1/head`)
+      remoteInstance = pollInstance
+      remoteCursor = 0
+      await saveRemoteCursor()
+      await alignHubCursor('instance-mismatch')
+      return
+    }
+    if (pollInstance !== '' && remoteInstance === '') {
+      remoteInstance = pollInstance
+      await saveRemoteCursor()
+    }
     for (const message of Array.isArray(result.messages) ? result.messages : []) {
       if (!Number.isSafeInteger(message?.id) || message.id <= remoteCursor) continue
-      remoteCursor = message.id
-      advanced = true
+      if (message.id > remoteCursor + 1) {
+        ctx.logger.warn(`collab-pair: relay cursor gap (expected <= ${remoteCursor + 1}, received ${message.id}); re-checking /v1/head`)
+        const head = await hubFetch(`/v1/head?room=${encodeURIComponent(cfg.hubRoom)}`)
+        const headInstance = relayInstanceOf(head)
+        if (headInstance !== '' && headInstance !== remoteInstance) {
+          ctx.logger.info(`collab-pair: relay instance changed from ${remoteInstance || '(none)'} to ${headInstance}; discarding cursor ${remoteCursor}`)
+          remoteInstance = headInstance
+          remoteCursor = 0
+          await saveRemoteCursor()
+          return
+        }
+        if (headInstance !== '') remoteInstance = headInstance
+        // Same instance: this gap comes from per-device filtering or hub pruning.
+        // Do not jump to head.cursor, or messages not yet read would be skipped.
+      }
       try {
         await handleRemoteMessage(message)
       } catch (error) {
-        ctx.logger.warn(`collab-pair: handling relay message ${message.id} failed: ${String(error)}`)
+        ctx.logger.warn(`collab-pair: handling relay message ${message.id} failed; cursor stays at ${remoteCursor} for a retry: ${String(error)}`)
+        throw error
       }
+      remoteCursor = message.id
+      await saveRemoteCursor()
     }
-    if (advanced) await saveRemoteCursor()
   }
 
   /** Topic derived from room + token, so the free relay needs no account. */
@@ -1243,6 +1712,7 @@ export function apply(ctx, rawConfig) {
     const text = await response.text()
     remoteLastPollAt = Date.now()
     remoteLastError = null
+    remoteConsecutiveFailures = 0
     let advanced = false
     for (const line of text.split('\n')) {
       if (line.trim() === '') continue
@@ -1271,7 +1741,8 @@ export function apply(ctx, rawConfig) {
         else await hubPollOnce()
       } catch (error) {
         remoteLastError = String(error instanceof Error ? error.message : error)
-        ctx.logger.warn(`collab-pair: relay poll failed: ${remoteLastError}`)
+        remoteConsecutiveFailures += 1
+        ctx.logger.warn(`collab-pair: relay poll failed (${remoteConsecutiveFailures} consecutive): ${remoteLastError}`)
         await new Promise((resolve) => setTimeout(resolve, 5000))
       }
     }
@@ -1292,8 +1763,17 @@ export function apply(ctx, rawConfig) {
     const alias = aliasText(payload.alias)
     const linkId = typeof payload.linkId === 'string' ? payload.linkId : ''
     const round = Number.isSafeInteger(payload.round) ? payload.round : 0
-    const reply = (type, extra) => sendRemote(message.from, type, { linkId, round, alias, device: cfg.deviceName, ...extra })
-      .catch((error) => ctx.logger.warn(`collab-pair: replying ${type} to ${message.from} failed: ${String(error)}`))
+    const reply = (type, extra) => {
+      const body = { linkId, round, alias, device: cfg.deviceName, ...extra }
+      if (type === 'error') {
+        return sendRemoteReliable(message.from, type, body, {
+          requestId: `cp-remote-reply-error-${linkId !== '' ? linkId : 'unknown'}-${round}`,
+          kind: 'remote-error',
+        }).catch((error) => ctx.logger.warn(`collab-pair: replying ${type} to ${message.from} failed: ${String(error)}`))
+      }
+      return sendRemote(message.from, type, body)
+        .catch((error) => ctx.logger.warn(`collab-pair: replying ${type} to ${message.from} failed: ${String(error)}`))
+    }
     if (alias === '' || linkId === '' || round < 1) {
       await reply('error', { code: 'bad-dispatch', message: '派发消息缺少 alias/linkId/round。' })
       return
@@ -1322,11 +1802,13 @@ export function apply(ctx, rawConfig) {
       `[[collab:${linkId}:r${round}]]`,
     ].join('\n')
     const requestId = `cp-remote-${linkId}-r${round}`
-    remoteInbound.set(record.session, { linkId, round, requestId, managerDevice: message.from, managerName, alias, dispatchedAt: Date.now() })
+    rememberRemoteInbound(record.session, { linkId, round, requestId, managerDevice: message.from, managerName, alias, dispatchedAt: Date.now() })
+    await persistRemoteInbound()
     try {
       await deliver(record.session, text, requestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
     } catch (error) {
       remoteInbound.delete(record.session)
+      await persistRemoteInbound()
       await reply('error', { code: 'deliver-failed', message: deliveryFailure(error) })
       return
     }
@@ -1369,9 +1851,12 @@ export function apply(ctx, rawConfig) {
       ...(link.history ?? []),
       { round, task: clip(pending.task, 300), status: report.status, summary: clip(summary, 500), at: Date.now() },
     ].slice(-cfg.maxHistory)
+    const workerTitle = link.label || link.remote.alias
+    const batching = cfg.autoRelay && cfg.reportBatching && managerLinks(link.manager, true).length > 1
+    queueManagerReportOutbox(link, pending, report, summary, '远程回报', workerTitle, batching)
     link.updatedAt = Date.now()
     await persist(link)
-    await deliverManagerReport({ link, pending, report, finalText: summary, reason: '远程回报', workerTitle: link.label || link.remote.alias })
+    await deliverManagerReport({ link, pending, report, finalText: summary, reason: '远程回报', workerTitle, direct: !batching })
   }
 
   /** Worker side: the manager closed this collaboration. */
@@ -1416,21 +1901,23 @@ export function apply(ctx, rawConfig) {
     }
     if (events === undefined) return
     if (!claimedBy(events, inbound)) return
-    remoteInbound.delete(session.id)
     const finalText = lastAssistantText(events)
     const summary = clip(finalText === '' ? '（本轮没有返回文本）' : finalText, cfg.maxRelayChars)
-    try {
-      await sendRemote(inbound.managerDevice, 'report', {
-        linkId: inbound.linkId,
-        round: inbound.round,
-        alias: inbound.alias,
-        device: cfg.deviceName,
-        status: 'done',
-        text: summary,
-      })
-    } catch (error) {
-      ctx.logger.warn(`collab-pair: sending a remote report to ${inbound.managerDevice} failed: ${String(error)}`)
-    }
+    // Queue (or send) the report before dropping the inbound marker: if this
+    // process dies in between, the persisted inbound record still lets us retry.
+    await sendRemoteReliable(inbound.managerDevice, 'report', {
+      linkId: inbound.linkId,
+      round: inbound.round,
+      alias: inbound.alias,
+      device: cfg.deviceName,
+      status: 'done',
+      text: summary,
+    }, {
+      requestId: `cp-remote-report-${inbound.linkId}-r${inbound.round}`,
+      kind: 'remote-report',
+    })
+    remoteInbound.delete(session.id)
+    await persistRemoteInbound()
   }
 
   /** The remote link for a link id, or undefined for a local link. */
@@ -1742,16 +2229,41 @@ export function apply(ctx, rawConfig) {
     if (byWorker.get(link.worker) === link.id) byWorker.delete(link.worker)
   }
 
-  /** Drop one link from memory and from durable storage. */
+  /**
+   * Drop one link from memory and durable storage. If the link still has
+   * undelivered outbox items, flush first; when the flush cannot clear them the
+   * record is kept (and a warning logged) instead of silently losing payloads.
+   * @returns {Promise<boolean>} true when the record was removed.
+   */
   async function forget(link) {
+    if (Array.isArray(link.outbox) && link.outbox.length > 0) {
+      // An explicit done/unlink deserves one attempt even if the backoff timer
+      // has not come due yet.
+      await flushOutbox(link, { force: true })
+      if (link.outbox.length > 0) {
+        ctx.logger.warn(`collab-pair: not forgetting link ${link.id}: ${link.outbox.length} outbox item(s) are still undelivered; keeping the record for a retry`)
+        return false
+      }
+    }
     unindex(link)
+    clearOutboxTimer(link.id)
     const domain = await ensureStorage()
-    if (domain === undefined) return
+    if (domain === undefined) return true
     try {
       await domain.table('links').delete(link.id)
     } catch (error) {
       ctx.logger.warn(`collab-pair: deleting link ${link.id} failed: ${String(error)}`)
     }
+    return true
+  }
+
+  /** Finish the deferred removal of a link whose outbox just drained. */
+  async function finalizeDeliveredLink(link) {
+    if (Array.isArray(link.outbox) && link.outbox.length > 0) return
+    const removed = await forget(link)
+    if (!removed) return
+    if (link.remote === undefined) await clearPrefix(link.worker)
+    if (managerLinks(link.manager).length === 0) await clearPrefix(link.manager)
   }
 
   /** Human list of one manager's active workers. */
@@ -1881,6 +2393,7 @@ export function apply(ctx, rawConfig) {
           relayedAt: isoTime(link.lastReport.relayedAt),
           ...(link.lastReport.deliveryError === undefined ? {} : { deliveryError: link.lastReport.deliveryError }),
         },
+        delivery: deliveryView(link),
         createdAt: isoTime(link.createdAt),
         updatedAt: isoTime(link.updatedAt),
       })
@@ -1933,7 +2446,9 @@ export function apply(ctx, rawConfig) {
     await persist(link)
     try {
       if (link.remote !== undefined) {
-        await sendRemote(link.remote.device, 'dispatch', {
+        // Never roll back a remote dispatch just because the relay is down: the
+        // envelope is persisted and retried, so the round stays pending.
+        await sendRemoteReliable(link.remote.device, 'dispatch', {
           alias: link.remote.alias,
           linkId: link.id,
           round,
@@ -1942,6 +2457,9 @@ export function apply(ctx, rawConfig) {
           managerDevice: cfg.deviceName,
           managerName: (await titleOf(link.manager)) ?? null,
           project: link.project,
+        }, {
+          requestId: `cp-${link.id}-r${round}-remote-dispatch`,
+          kind: 'remote-dispatch',
         })
       } else {
         await deliver(link.worker, dispatchText(link, round, task, acceptance), requestId, 'queue', signal)
@@ -1969,6 +2487,8 @@ export function apply(ctx, rawConfig) {
     const workerTitle = await titleOf(current.worker)
     if (workerTitle !== undefined && workerTitle !== current.label) current.label = workerTitle
     const status = report?.status ?? 'unreported'
+    const relayRequestId = `cp-${current.id}-r${pending.round}-to-manager`
+    const batching = cfg.autoRelay && cfg.reportBatching && managerLinks(current.manager, true).length > 1
     current.pending = null
     current.nudges = 0
     delete current.lastNudgeAt
@@ -1981,7 +2501,7 @@ export function apply(ctx, rawConfig) {
       text: finalText,
       turnReason: L.reasonText(reason),
       relayedAt: Date.now(),
-      relayRequestId: `cp-${current.id}-r${pending.round}-to-manager`,
+      relayRequestId,
     }
     current.history = [
       ...(current.history ?? []),
@@ -1993,10 +2513,13 @@ export function apply(ctx, rawConfig) {
         at: Date.now(),
       },
     ].slice(-cfg.maxHistory)
+    // Persist the retryable payload together with the cleared pending: a crash
+    // after this write still leaves something the startup scan can resend.
+    queueManagerReportOutbox(current, pending, report, finalText, reason, workerTitle, batching)
     current.updatedAt = Date.now()
     await persist(current)
     if (!cfg.autoRelay) return
-    await deliverManagerReport({ link: current, pending, report, finalText, reason, workerTitle })
+    await deliverManagerReport({ link: current, pending, report, finalText, reason, workerTitle, direct: !batching })
   }
 
   /**
@@ -2112,70 +2635,246 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Deliver one report immediately, or add it to the manager's digest. */
-  async function deliverManagerReport({ link, pending, report, finalText, reason, workerTitle }) {
+  async function deliverManagerReport({ link, pending, report, finalText, reason, workerTitle, direct }) {
     if (!cfg.autoRelay) return
-    if (!cfg.reportBatching || managerLinks(link.manager, true).length <= 1) {
-      const text = reportText({ link, pending, report, finalText, reason, workerTitle })
-      const relayRequestId = link.lastReport?.relayRequestId ?? `cp-${link.id}-r${pending.round}-to-manager`
-      try {
-        await deliver(link.manager, text, relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
-      } catch (error) {
-        if (link.lastReport !== null) {
-          link.lastReport.deliveryError = String(error instanceof Error ? error.message : error)
-          await persist(link)
-        }
-        ctx.logger.warn(`collab-pair: delivering a report for ${link.id} to the manager failed: ${String(error)}`)
-        setTimeout(() => {
-          if (!alive) return
-          void deliver(link.manager, text, relayRequestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
-            .then(async () => {
-              if (link.lastReport !== null && link.lastReport.deliveryError !== undefined) {
-                delete link.lastReport.deliveryError
-                await persist(link)
-              }
-            })
-            .catch((retryError) => ctx.logger.warn(`collab-pair: relay retry for ${link.id} failed: ${String(retryError)}`))
-        }, 60000)
-      }
+    const immediate = direct === undefined ? (!cfg.reportBatching || managerLinks(link.manager, true).length <= 1) : direct
+    if (!immediate) {
+      await enqueueManagerReport(link.manager, {
+        linkId: link.id,
+        workerTitle: workerTitle || link.label || link.worker,
+        round: pending.round,
+        status: report?.status ?? 'unreported',
+        statusLabel: L.statusLabel(report?.status ?? 'unreported'),
+        summary: clip(report?.summary ?? '', 800),
+        next: clip(report?.next ?? '', 300),
+      })
       return
     }
-    enqueueManagerReport(link.manager, {
-      linkId: link.id,
-      workerTitle: workerTitle || link.label || link.worker,
-      round: pending.round,
-      status: report?.status ?? 'unreported',
-      statusLabel: L.statusLabel(report?.status ?? 'unreported'),
-      summary: clip(report?.summary ?? '', 800),
-      next: clip(report?.next ?? '', 300),
+    // Both local and remote reports queued their rendered text on link.outbox
+    // before this call (relayReport / handleRemoteReport), so a relay outage no
+    // longer falls back to a single in-memory 60s timer.
+    await flushOutbox(link)
+  }
+
+  /** Add or replace one outbox item on a link. */
+  function enqueueOutbox(link, item) {
+    const outbox = Array.isArray(link.outbox) ? link.outbox.filter((entry) => entry.requestId !== item.requestId) : []
+    outbox.push(item)
+    link.outbox = outbox.slice(-OUTBOX_ITEM_LIMIT)
+    return item
+  }
+
+  /** Queue the rendered manager report on the link outbox (direct deliveries only). */
+  function queueManagerReportOutbox(link, pending, report, finalText, reason, workerTitle, batching) {
+    if (!cfg.autoRelay || batching) return
+    const requestId = link.lastReport?.relayRequestId ?? `cp-${link.id}-r${pending.round}-to-manager`
+    enqueueOutbox(link, {
+      requestId,
+      kind: 'report',
+      payload: { text: reportText({ link, pending, report, finalText, reason, workerTitle }) },
+      attempts: 0,
+      nextRetryAt: Date.now(),
+      lastError: '',
+      createdAt: Date.now(),
     })
   }
 
-  /** Add one report to a manager's digest window. */
-  function enqueueManagerReport(managerId, item) {
-    let batch = reportBatches.get(managerId)
-    if (batch === undefined) {
-      batch = { items: [], timer: null, inFlight: null, safety: null }
-      reportBatches.set(managerId, batch)
+  /** Delivery state exposed to the UI (the field names are a hard contract). */
+  function deliveryView(link) {
+    const items = Array.isArray(link.outbox) ? [...link.outbox].sort((left, right) => left.createdAt - right.createdAt) : []
+    const item = items[0]
+    if (item === undefined) {
+      const error = link.lastReport !== null && typeof link.lastReport === 'object' && typeof link.lastReport.deliveryError === 'string'
+        ? link.lastReport.deliveryError
+        : ''
+      return {
+        state: error === '' ? 'none' : 'failed',
+        attempts: 0,
+        lastError: error === '' ? null : error,
+        nextRetryAt: null,
+        lastAttemptAt: null,
+      }
     }
-    batch.items.push(item)
+    const exhausted = item.nextRetryAt === null || item.nextRetryAt === undefined
+    return {
+      state: exhausted ? 'failed' : 'pending',
+      attempts: item.attempts,
+      lastError: item.lastError || null,
+      nextRetryAt: isoTime(item.nextRetryAt),
+      lastAttemptAt: isoTime(typeof item.payload?.attemptedAt === 'number' ? item.payload.attemptedAt : null),
+    }
+  }
+
+  function clearOutboxTimer(linkId) {
+    const timer = outboxTimers.get(linkId)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    outboxTimers.delete(linkId)
+  }
+
+  /** Schedule the earliest due outbox retry for one link. */
+  function scheduleOutbox(link) {
+    clearOutboxTimer(link.id)
+    if (!alive) return
+    const pending = (link.outbox ?? []).filter((item) => item.nextRetryAt !== null)
+    if (pending.length === 0) return
+    const due = Math.min(...pending.map((item) => (Number.isFinite(item.nextRetryAt) ? item.nextRetryAt : Date.now())))
+    const timer = setTimeout(() => {
+      outboxTimers.delete(link.id)
+      if (!alive) return
+      const current = links.get(link.id)
+      if (current !== undefined) void flushOutbox(current)
+    }, Math.max(0, due - Date.now()))
+    if (typeof timer.unref === 'function') timer.unref()
+    outboxTimers.set(link.id, timer)
+  }
+
+  /** Try one outbox item once; on failure advance attempts and the backoff. */
+  async function attemptOutboxItem(link, item) {
+    if (!cfg.autoRelay) return false
+    item.payload = { ...(item.payload ?? {}), attemptedAt: Date.now() }
+    try {
+      await deliver(link.manager, item.payload.text, item.requestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
+      link.outbox = (link.outbox ?? []).filter((entry) => entry.requestId !== item.requestId)
+      if (link.lastReport !== null && typeof link.lastReport === 'object') delete link.lastReport.deliveryError
+      link.updatedAt = Date.now()
+      await persist(link)
+      ctx.logger.info(`collab-pair: outbox delivery for ${link.id} succeeded (${item.requestId})`)
+      if ((link.outbox ?? []).length === 0
+        && (link.retireAfterDelivery === true || (link.status === DONE && link.mode === 'temporary'))) {
+        void finalizeDeliveredLink(link)
+      }
+      return true
+    } catch (error) {
+      item.attempts += 1
+      item.lastError = clip(error instanceof Error ? error.message : String(error), 500)
+      item.nextRetryAt = item.attempts >= OUTBOX_MAX_ATTEMPTS ? null : Date.now() + OUTBOX_RETRY_DELAYS_MS[item.attempts - 1]
+      if (link.lastReport !== null && typeof link.lastReport === 'object') link.lastReport.deliveryError = item.lastError
+      link.updatedAt = Date.now()
+      await persist(link)
+      ctx.logger.warn(`collab-pair: outbox delivery for ${link.id} failed (attempt ${item.attempts}/${OUTBOX_MAX_ATTEMPTS}): ${item.lastError}`)
+      return false
+    }
+  }
+
+  /** Drain one link's outbox in creation order (one failure stops the line). */
+  async function flushOutboxOnce(link, force = false) {
+    if (!alive || !cfg.autoRelay) return
+    clearOutboxTimer(link.id)
+    const items = [...(link.outbox ?? [])].sort((left, right) => left.createdAt - right.createdAt)
+    for (const item of items) {
+      if (!Array.isArray(link.outbox) || !link.outbox.some((entry) => entry.requestId === item.requestId)) continue
+      if (item.nextRetryAt === null) continue
+      if (!force && Number.isFinite(item.nextRetryAt) && item.nextRetryAt > Date.now()) break
+      const delivered = await attemptOutboxItem(link, item)
+      if (!delivered) {
+        scheduleOutbox(link)
+        return
+      }
+    }
+    if (Array.isArray(link.outbox) && link.outbox.some((item) => item.nextRetryAt !== null)) scheduleOutbox(link)
+  }
+
+  /** Serialize outbox flushes per link so a report is never sent twice. */
+  function flushOutbox(link, options = {}) {
+    const previous = outboxRuns.get(link.id) ?? Promise.resolve()
+    const run = () => flushOutboxOnce(link, options.force === true)
+    const next = previous.then(run, run).catch((error) => {
+      ctx.logger.warn(`collab-pair: outbox flush for ${link.id} failed: ${String(error)}`)
+    })
+    outboxRuns.set(link.id, next)
+    void next.finally(() => {
+      if (outboxRuns.get(link.id) === next) outboxRuns.delete(link.id)
+    })
+    return next
+  }
+
+  /** Drop expired or over-limit link outbox items; true when changed. */
+  function pruneLinkOutbox(link) {
+    if (!Array.isArray(link.outbox) || link.outbox.length === 0) return false
+    const now = Date.now()
+    const kept = link.outbox
+      .filter((item) => !Number.isFinite(item.createdAt) || now - item.createdAt <= PERSISTED_TTL_MS)
+      .slice(-OUTBOX_ITEM_LIMIT)
+    if (kept.length === link.outbox.length) return false
+    link.outbox = kept
+    return true
+  }
+
+  /** Startup scan: resend due outbox payloads and schedule the rest. */
+  async function recoverOutbox() {
+    if (!alive) return
+    await domainReady.catch(() => undefined)
+    for (const link of [...links.values()]) {
+      if (!alive) return
+      // Remote links use the same link outbox for their manager report delivery,
+      // so they are recovered here too.
+      if (pruneLinkOutbox(link)) await persist(link)
+      if (!Array.isArray(link.outbox) || link.outbox.length === 0) continue
+      const due = link.outbox.some((item) => item.nextRetryAt !== null
+        && (!Number.isFinite(item.nextRetryAt) || item.nextRetryAt <= Date.now()))
+      if (due) await flushOutbox(link)
+      else scheduleOutbox(link)
+    }
+  }
+
+  /** Schedule the next persisted digest attempt for one manager. */
+  function scheduleDigestBatch(managerId) {
+    const batch = digestBatches.get(managerId)
+    if (batch === undefined || !alive) return
+    if (batch.timer !== null) {
+      clearTimeout(batch.timer)
+      batch.timer = null
+    }
+    if (batch.inFlight !== null || batch.items.length === 0) return
+    if (batch.nextRetryAt === null) return
+    const due = Number.isFinite(batch.nextRetryAt) && batch.nextRetryAt > 0 ? batch.nextRetryAt : Date.now()
+    batch.timer = setTimeout(() => {
+      batch.timer = null
+      void flushManagerReports(managerId)
+    }, Math.max(0, due - Date.now()))
+    if (typeof batch.timer.unref === 'function') batch.timer.unref()
+  }
+
+  /** Add one report to a manager's persisted digest window. */
+  async function enqueueManagerReport(managerId, item) {
+    let batch = digestBatches.get(managerId)
+    if (batch === undefined) {
+      batch = { items: [], timer: null, inFlight: null, safety: null, attempts: 0, nextRetryAt: 0, lastError: '', createdAt: Date.now() }
+      digestBatches.set(managerId, batch)
+    }
+    const wasEmpty = batch.items.length === 0
+    batch.items.push({ ...item, id: `dg-${randomUUID().slice(0, 8)}` })
+    if (batch.items.length > DIGEST_ITEM_LIMIT) batch.items = batch.items.slice(-DIGEST_ITEM_LIMIT)
+    if (wasEmpty || batch.nextRetryAt === null) {
+      // A fresh item revives a batch that already exhausted its retries.
+      batch.attempts = 0
+      batch.lastError = ''
+      batch.nextRetryAt = Date.now() + cfg.batchWindowSeconds * 1000
+      batch.createdAt = Date.now()
+    }
+    await persistDigestBatch(managerId)
     if (batch.inFlight !== null) return
     if (batch.items.length >= cfg.batchMaxReports) {
-      void flushManagerReports(managerId)
+      // Early flush at the batch cap; only a retry backoff (attempts > 0) may
+      // still push the send into the future.
+      if (batch.attempts === 0) batch.nextRetryAt = Date.now()
+      await flushManagerReports(managerId)
       return
     }
-    if (batch.timer === null) {
-      batch.timer = setTimeout(() => {
-        batch.timer = null
-        void flushManagerReports(managerId)
-      }, cfg.batchWindowSeconds * 1000)
-    }
+    if (batch.timer === null) scheduleDigestBatch(managerId)
   }
 
   /** Send one digest for a manager, then wait for that turn to be read. */
   async function flushManagerReports(managerId) {
-    const batch = reportBatches.get(managerId)
+    const batch = digestBatches.get(managerId)
     if (batch === undefined || batch.inFlight !== null || batch.items.length === 0) return
-    const items = batch.items.splice(0, batch.items.length)
+    if (batch.nextRetryAt === null) return
+    if (Number.isFinite(batch.nextRetryAt) && batch.nextRetryAt > Date.now()) {
+      scheduleDigestBatch(managerId)
+      return
+    }
+    const items = batch.items.slice(0, batch.items.length)
     const priority = (status) => (status === 'blocked' ? 0 : status === 'partial' ? 1 : status === 'done' ? 2 : 3)
     items.sort((left, right) => priority(left.status) - priority(right.status))
     const marker = `[[collab-digest:${randomUUID().slice(0, 8)}]]`
@@ -2186,16 +2885,25 @@ export function apply(ctx, rawConfig) {
       await deliver(managerId, text, requestId, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
     } catch (error) {
       batch.inFlight = null
-      batch.items.unshift(...items)
-      if (batch.timer === null) {
-        batch.timer = setTimeout(() => {
-          batch.timer = null
-          void flushManagerReports(managerId)
-        }, 60000)
-      }
-      ctx.logger.warn(`collab-pair: delivering a report digest for ${managerId} failed: ${String(error)}`)
+      batch.attempts += 1
+      batch.lastError = clip(error instanceof Error ? error.message : String(error), 500)
+      batch.nextRetryAt = batch.attempts >= OUTBOX_MAX_ATTEMPTS ? null : Date.now() + OUTBOX_RETRY_DELAYS_MS[batch.attempts - 1]
+      await persistDigestBatch(managerId)
+      scheduleDigestBatch(managerId)
+      ctx.logger.warn(`collab-pair: delivering a report digest for ${managerId} failed (attempt ${batch.attempts}/${OUTBOX_MAX_ATTEMPTS}): ${batch.lastError}`)
       return
     }
+    const delivered = new Set(items.map((item) => item.id))
+    batch.items = batch.items.filter((item) => !delivered.has(item.id))
+    batch.attempts = 0
+    batch.lastError = ''
+    batch.nextRetryAt = 0
+    if (batch.timer !== null) {
+      clearTimeout(batch.timer)
+      batch.timer = null
+    }
+    await persistDigestBatch(managerId)
+    if (batch.safety !== null) clearTimeout(batch.safety)
     batch.safety = setTimeout(() => {
       if (batch.inFlight !== null) {
         batch.inFlight = null
@@ -2204,9 +2912,31 @@ export function apply(ctx, rawConfig) {
     }, 15 * 60000)
   }
 
+  /** Startup scan for persisted manager digest queues. */
+  async function recoverDigestBatches() {
+    if (!alive) return
+    await remoteReady.catch(() => undefined)
+    for (const managerId of [...digestBatches.keys()]) {
+      if (!alive) return
+      const batch = digestBatches.get(managerId)
+      if (batch === undefined) continue
+      if (Date.now() - batch.createdAt > PERSISTED_TTL_MS) {
+        digestBatches.delete(managerId)
+        await persistDigestBatch(managerId)
+        continue
+      }
+      if (batch.items.length === 0) continue
+      if (batch.nextRetryAt === null || (Number.isFinite(batch.nextRetryAt) && batch.nextRetryAt > Date.now())) {
+        scheduleDigestBatch(managerId)
+        continue
+      }
+      await flushManagerReports(managerId)
+    }
+  }
+
   /** A manager finished a turn: release the digest if that turn read it. */
   function releaseManagerBatch(session, event) {
-    const batch = reportBatches.get(session.id)
+    const batch = digestBatches.get(session.id)
     if (batch === undefined || batch.inFlight === null) return
     const turn = event.data?.turn
     if (!Number.isSafeInteger(turn)) return
@@ -2397,11 +3127,17 @@ export function apply(ctx, rawConfig) {
         if (workerLink(agent.id) !== undefined) {
           throw new CollabError(`当前对话已经是协作 ${ownWorker?.id ?? ''} 的员工，不能再加入其他协作；请先 collab_unlink。`)
         }
-        if (ownWorker !== undefined) {
-          throw new CollabError(`当前对话已永久关联到协作 ${ownWorker.id}（已结束）；请先 collab_unlink。`)
+        // A finished permanent worker may be promoted to manager; any other
+        // permanent association still has to be removed explicitly first.
+        if (ownWorker !== undefined && !(role === 'manager' && ownWorker.status === DONE)) {
+          throw new CollabError(`当前对话已永久关联到协作 ${ownWorker.id}（${ownWorker.status}）；请先 collab_unlink，或等它结束后再用 collab_worker_create 升格为项目经理。`)
         }
         if (role === 'worker' && managed.length > 0) {
           throw new CollabError(`当前对话正在管理 ${managed.length} 个员工，不能同时作为别人的员工。`)
+        }
+        const task = typeof args?.task === 'string' ? args.task.trim() : ''
+        if (task !== '' && role === 'worker') {
+          throw new CollabError('role=worker 时不能通过 task 派发任务：task 只用于 role=manager 建立关联后立即派发第一轮。')
         }
         const goal = typeof args?.goal === 'string' ? args.goal.trim() : ''
         const requestedProject = typeof args?.project === 'string' ? args.project.trim() : ''
@@ -2451,7 +3187,6 @@ export function apply(ctx, rawConfig) {
         await applyPrefix(manager, cfg.prefixManager)
         await applyPrefix(worker, cfg.prefixWorker)
         let receipt = null
-        const task = typeof args?.task === 'string' ? args.task.trim() : ''
         if (task !== '' && role === 'manager') {
           const acceptance = typeof args?.acceptance === 'string' ? args.acceptance.trim() : ''
           const sent = await dispatchRound(link, task, acceptance, exec.signal, false)
@@ -2506,7 +3241,7 @@ export function apply(ctx, rawConfig) {
       },
       async execute(args, exec) {
         const agent = requireAgent(exec)
-        if (workerAssociation(agent.id) !== undefined) throw new CollabError('当前对话是员工，不能创建或管理员工。')
+        if (workerLink(agent.id) !== undefined) throw new CollabError('当前对话有进行中的员工协作，不能创建或管理员工。')
         const link = args?.link !== false
         const task = typeof args?.task === 'string' ? args.task.trim() : ''
         const acceptance = typeof args?.acceptance === 'string' ? args.acceptance.trim() : ''
@@ -2566,7 +3301,9 @@ export function apply(ctx, rawConfig) {
             : `已创建并关联员工 ${sessionId}${title === null ? '' : `（${title}）`}${receipt === null ? '' : `，第 ${receipt.round} 轮任务已派发`}。`,
         }
       },
-      when: ({ agent }) => workerAssociation(agent.id) === undefined,
+      // A finished permanent worker keeps workerAssociation(), but may still be
+      // promoted: only an active worker link blocks creating/managing workers.
+      when: ({ agent }) => workerLink(agent.id) === undefined,
     })
 
     toolExecutors.remote = register({
@@ -2632,7 +3369,7 @@ export function apply(ctx, rawConfig) {
           return { ok: true, action: 'remove-alias', alias, removed: existed }
         }
         if (action === 'link') {
-          if (workerAssociation(agent.id) !== undefined) throw new CollabError('当前对话是员工，不能作为远程协作的项目经理。')
+          if (workerLink(agent.id) !== undefined) throw new CollabError('当前对话是员工，不能作为远程协作的项目经理。')
           const device = typeof args?.device === 'string' ? args.device.trim() : ''
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(device)) throw new CollabError('device 必须由字母、数字、下划线或连字符组成。')
           const worker = aliasText(args?.worker)
@@ -2825,6 +3562,7 @@ export function apply(ctx, rawConfig) {
                   relayedAt: link.lastReport.relayedAt,
                   ...(link.lastReport.deliveryError === undefined ? {} : { deliveryError: link.lastReport.deliveryError }),
                 },
+              delivery: deliveryView(link),
               history: link.history,
             })
           }
@@ -2880,6 +3618,7 @@ export function apply(ctx, rawConfig) {
               reported: link.pending.report !== null,
             },
           lastReport: link.lastReport,
+          delivery: deliveryView(link),
           history: link.history,
         }
       },
@@ -3001,6 +3740,7 @@ export function apply(ctx, rawConfig) {
           title: stage.title || '',
           status: stage.status,
           acceptance: stage.acceptance || '',
+          summary: stage.summary ?? '',
           prompt: clip(stage.prompt, 400),
         }))
         if (action === 'add') {
@@ -3127,6 +3867,7 @@ export function apply(ctx, rawConfig) {
         }
         const closed = []
         const removed = []
+        const retained = []
         const notified = []
         for (const link of targets) {
           const temporary = link.mode !== 'permanent'
@@ -3139,16 +3880,15 @@ export function apply(ctx, rawConfig) {
           await persist(link)
           closed.push({ linkId: link.id, worker: link.worker, mode: link.mode })
           if (link.remote !== undefined) {
-            try {
-              await sendRemote(link.remote.device, 'done', {
-                linkId: link.id,
-                round: link.round,
-                alias: link.remote.alias,
-                summary: link.finalSummary,
-              })
-            } catch (error) {
-              ctx.logger.warn(`collab-pair: notifying the remote device of completion failed: ${String(error)}`)
-            }
+            await sendRemoteReliable(link.remote.device, 'done', {
+              linkId: link.id,
+              round: link.round,
+              alias: link.remote.alias,
+              summary: link.finalSummary,
+            }, {
+              requestId: `cp-${link.id}-done-remote`,
+              kind: 'remote-done',
+            })
           } else if (cfg.notifyWorkerOnDone) {
             try {
               await deliver(link.worker, doneText(link, link.finalSummary), `cp-${link.id}-done-to-worker`, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
@@ -3158,9 +3898,13 @@ export function apply(ctx, rawConfig) {
             }
           }
           if (temporary) {
-            await forget(link)
-            if (link.remote === undefined) await clearPrefix(link.worker)
-            removed.push({ linkId: link.id, worker: link.worker })
+            const removedNow = await forget(link)
+            if (removedNow) {
+              if (link.remote === undefined) await clearPrefix(link.worker)
+              removed.push({ linkId: link.id, worker: link.worker })
+            } else {
+              retained.push({ linkId: link.id, worker: link.worker })
+            }
           }
         }
         if (managerLinks(agent.id).length === 0) await clearPrefix(agent.id)
@@ -3168,13 +3912,16 @@ export function apply(ctx, rawConfig) {
           ok: true,
           closed,
           removed,
+          retained,
           workerNotified: notified,
-          message: removed.length === 0
+          message: `${removed.length === 0
             ? `已结束 ${closed.length} 个员工协作（永久关联保留，可继续派发或手动解除）。`
-            : `已结束 ${closed.length} 个员工协作，其中 ${removed.length} 个临时关联已自动解绑。`,
+            : `已结束 ${closed.length} 个员工协作，其中 ${removed.length} 个临时关联已自动解绑。`}${retained.length === 0 ? '' : `另有 ${retained.length} 个临时关联因回报尚未送达而保留，投递成功后会自动解绑。`}`,
         }
       },
-      when: ({ agent }) => managerHasWork(agent.id),
+      // Permanent finished links keep managerHasWork() true; done must only be
+      // offered while an active round/link exists.
+      when: ({ agent }) => managerLinks(agent.id, true).length > 0,
     })
 
     toolExecutors.unlink = register({
@@ -3206,10 +3953,25 @@ export function apply(ctx, rawConfig) {
           }
           const linkId = ownWorker.id
           const managerId = ownWorker.manager
-          await forget(ownWorker)
-          await clearPrefix(agent.id)
-          if (managerLinks(managerId).length === 0) await clearPrefix(managerId)
-          return { ok: true, removed: [{ linkId, worker: agent.id }], peerNotified: notified }
+          const removedNow = await forget(ownWorker)
+          if (removedNow) {
+            await clearPrefix(agent.id)
+            if (managerLinks(managerId).length === 0) await clearPrefix(managerId)
+            return { ok: true, removed: [{ linkId, worker: agent.id }], retained: [], peerNotified: notified }
+          }
+          // Keep the record until its outbox drains; hide it from the active view.
+          ownWorker.status = STOPPED
+          ownWorker.retireAfterDelivery = true
+          ownWorker.updatedAt = Date.now()
+          index(ownWorker)
+          await persist(ownWorker)
+          return {
+            ok: true,
+            removed: [],
+            retained: [{ linkId, worker: agent.id }],
+            peerNotified: notified,
+            message: '协作已标记为解除，但仍有未送达的回报；投递成功后会自动删除关联。',
+          }
         }
         const candidates = usableManagerLinks(agent.id)
         if (candidates.length === 0) throw new CollabError('当前对话没有可解除的员工协作。')
@@ -3224,17 +3986,17 @@ export function apply(ctx, rawConfig) {
           throw new CollabError(`当前对话有 ${candidates.length} 个员工，请用 worker 指定或传 all=true：\n${workerList(candidates)}`)
         }
         const removed = []
+        const retained = []
         let notified = 0
         for (const link of targets) {
           if (args?.notify === true) {
             const reason = typeof args?.reason === 'string' ? args.reason.trim() : ''
             if (link.remote !== undefined) {
-              try {
-                await sendRemote(link.remote.device, 'done', { linkId: link.id, alias: link.remote.alias, summary: reason })
-                notified += 1
-              } catch (error) {
-                ctx.logger.warn(`collab-pair: notifying the remote device of unlink failed: ${String(error)}`)
-              }
+              const outcome = await sendRemoteReliable(link.remote.device, 'done', { linkId: link.id, alias: link.remote.alias, summary: reason }, {
+                requestId: `cp-${link.id}-unlink-remote-done`,
+                kind: 'remote-done',
+              })
+              if (outcome.ok) notified += 1
             } else {
               try {
                 await deliver(link.worker, ['【协作结束】', '项目经理已解除本次协作。', ...(reason === '' ? [] : ['', `原因：${reason}`]), `[[collab:${link.id}:unlink]]`].join('\n'), `cp-${link.id}-unlink-to-worker`, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
@@ -3244,25 +4006,30 @@ export function apply(ctx, rawConfig) {
               }
             }
           }
-          removed.push({ linkId: link.id, worker: link.worker })
-          await forget(link)
-          if (link.remote === undefined) await clearPrefix(link.worker)
+          const removedNow = await forget(link)
+          if (removedNow) {
+            removed.push({ linkId: link.id, worker: link.worker })
+            if (link.remote === undefined) await clearPrefix(link.worker)
+          } else {
+            link.status = STOPPED
+            link.retireAfterDelivery = true
+            link.updatedAt = Date.now()
+            index(link)
+            await persist(link)
+            retained.push({ linkId: link.id, worker: link.worker })
+          }
         }
         if (managerLinks(agent.id).length === 0) await clearPrefix(agent.id)
-        return { ok: true, removed, peerNotified: notified > 0 }
+        return {
+          ok: true,
+          removed,
+          retained,
+          peerNotified: notified > 0,
+          ...(retained.length === 0 ? {} : { message: `${retained.length} 个关联仍有未送达的回报，已标记解除并保留记录；投递成功后会自动删除。` }),
+        }
       },
       when: ({ agent }) => managerHasWork(agent.id) || workerAssociation(agent.id) !== undefined,
     })
-  }
-
-  /** Whether one session manages at least one active worker. */
-  function isManager(sessionId) {
-    return managerLinks(sessionId, true).length > 0
-  }
-
-  /** Whether one session is an active worker. */
-  function isWorker(sessionId) {
-    return workerAssociation(sessionId) !== undefined
   }
 
   /** Require the calling agent. */
@@ -3382,7 +4149,7 @@ export function apply(ctx, rawConfig) {
           if (action === 'manage') {
             const agent = invocation.agent
             if (agent === undefined) return { kind: 'error', text: '无法确定当前对话。' }
-            if (workerAssociation(agent.id) !== undefined) return { kind: 'error', text: '当前对话是员工，不能设为项目经理。' }
+            if (workerLink(agent.id) !== undefined) return { kind: 'error', text: '当前对话是员工，不能设为项目经理。' }
             let worker = null
             if (usableManagerLinks(agent.id).length === 0) {
               try {
@@ -3436,14 +4203,16 @@ export function apply(ctx, rawConfig) {
                   if (!response.ok) throw new Error(`HTTP ${response.status}`)
                   await response.text()
                 }
-                return { kind: 'success', text: JSON.stringify({ ok: true, mode: cfg.relayMode, device: cfg.deviceName, room: cfg.hubRoom, ...(message === '' ? {} : { message }) }) }
+                return { kind: 'success', text: JSON.stringify({ ok: true, relayMode: cfg.relayMode, mode: cfg.relayMode, device: cfg.deviceName, room: cfg.hubRoom, ...(message === '' ? {} : { message }) }) }
               } catch (error) {
                 return { kind: 'error', text: `连接测试失败：${error instanceof Error ? error.message : String(error)}` }
               }
             }
             if (sub === 'set') {
-              const mode = args?.mode === 'hub' || args?.mode === 'ntfy' || args?.mode === 'off' ? args.mode : ''
-              if (mode === '') return { kind: 'error', text: 'mode 必须是 hub / ntfy / off。' }
+              // Canonical input is relayMode; `mode` stays accepted for old callers.
+              const requestedMode = typeof args?.mode === 'string' ? args.mode : (typeof args?.relayMode === 'string' ? args.relayMode : '')
+              const mode = requestedMode === 'hub' || requestedMode === 'ntfy' || requestedMode === 'off' ? requestedMode : ''
+              if (mode === '') return { kind: 'error', text: 'mode / relayMode 必须是 hub / ntfy / off。' }
               const hubUrl = normalizeHubUrl(args?.hubUrl)
               const room = typeof args?.hubRoom === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(args.hubRoom) ? args.hubRoom : 'default'
               const providedToken = typeof args?.hubToken === 'string' ? args.hubToken.trim() : ''
@@ -3462,7 +4231,7 @@ export function apply(ctx, rawConfig) {
                 hubToken: token,
                 deviceName: device,
               }))
-              return { kind: 'success', text: JSON.stringify({ ok: true, mode, reload: true }) }
+              return { kind: 'success', text: JSON.stringify({ ok: true, relayMode: mode, mode, reload: true }) }
             }
             return { kind: 'error', text: 'action 必须是 get / set / test。' }
           }

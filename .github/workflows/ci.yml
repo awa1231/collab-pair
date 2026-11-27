@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Kept in sync with package.json "engines": { "node": ">=20" }.
+        node: [20, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # This workflow only runs checks that work in a single checkout.
+      # The cross-tree drift check (node publish/sync.mjs --check) is
+      # intentionally NOT here: GitHub has no sibling A/B/C trees. Run it
+      # locally before release; see PUBLISH.md §2. Do not add it back.
+      - name: Syntax check (all JS/MJS)
+        run: |
+          find . -path ./node_modules -prune -o \( -name '*.js' -o -name '*.mjs' \) -print0 \
+            | xargs -0 -r -n1 node --check
+
+      - name: Unit + integration tests (single-tree)
+        run: node --test test/
+        # test/sync.test.mjs depends on the sibling publish/sync.mjs and
+        # skips itself by name on a clean checkout instead of failing.
+
+      - name: Version consistency (single-tree)
+        run: node scripts/check-version.mjs
+
+      - name: Package manifest
+        run: node scripts/check-pack.mjs

@@ -1,9 +1,15 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-collab-pair',
+  id: '@local/collab-pair',
   factory(require) {
     const React = require('react')
     const h = React.createElement
     const NS = 'collab-pair'
+
+    /** A board snapshot older than this is surfaced as possibly stale. */
+    const BOARD_STALE_MS = 60000
+
+    /** From this many consecutive relay failures on, the relay is shown as reconnecting. */
+    const RELAY_FAILURE_THRESHOLD = 3
 
     const MESSAGES = {
       zh: {
@@ -38,7 +44,10 @@ window.__ModuleLoader__.load({
           '• 阶段是派给员工的；对话待办是发给当前对话自己的。',
           '',
           '⑤ 跨设备',
-          '• 自建 hub：hub 机器运行 node hub.js --port 8787 --token <密钥>；用局域网 IP 或 HTTPS 隧道；127.0.0.1 只在本机有效。',
+          '• 自建 hub：在 hub 机器运行 node hub.js --port 8787 --token <自拟密钥>；密钥由你自己生成、至少 8 位，两台设备填同一个。缺 token、空、写成 true 或短于 8 位，hub 都会打印用法并以非零退出。',
+          '• hub 缺省只监听 127.0.0.1（仅本机可达）；跨设备启动时必须显式加 --host 0.0.0.0，并自行在外层加 HTTPS 隧道。',
+          '• 启动日志只打印密钥的 sha256 指纹（前 8 位），不打印原文——不需要从启动日志里复制任何东西。',
+          '• hub 重启后客户端会按 instance 自动重新对齐，不需要清缓存或改游标。',
           '• 免费 ntfy：两台设备填同一个 room + 长 token，免部署；消息经公共服务器。',
           '• 员工设备注册别名；经理设备填设备名+别名关联；点「测试连接」。',
           '• 远程员工文件不共享：用共同 git remote/网络盘，或让员工回报 patch。',
@@ -48,19 +57,22 @@ window.__ModuleLoader__.load({
         ].join('\n'),
         summaryExpand: '展开',
         summaryCollapse: '收起',
-        summaryRelayHint: '自建 hub 或免费 ntfy.sh；两台设备同 room/token。',
         workSession: '工作会话',
         workSessionHint: '选择要操作的对话。建立关联时，它就是项目经理对话。',
         messageLanguage: '对话消息语言',
         langZh: '中文',
         langEn: 'English',
         languageChanged: '消息语言已切换，正在重新加载…',
+        languageNotSaved: '语言未保存：请手动修改 cordis.patch.yml 里的 language。',
         noSessions: '还没有可用的对话，请先在左侧新建一个对话。',
         loading: '读取中…',
         refresh: '刷新',
         busy: '处理中…',
         boardTitle: '全部任务',
         boardSummary: '{active} 进行中 / 共 {total}',
+        boardReadAt: '读取于 {time}',
+        boardReadAtStale: '读取于 {time} · 可能过期',
+        boardGroupManagerLine: '项目经理：{manager}',
         noTasks: '还没有任何协作任务。',
         currentTitle: '当前会话',
         linkTitle: '关联员工',
@@ -72,7 +84,7 @@ window.__ModuleLoader__.load({
         modePermanent: '永久关联（直到手动解除）',
         modeTempShort: '临时',
         modePermShort: '永久',
-        projectLabel: '项目',
+        projectLine: '项目：{project}',
         remoteLabel: '远程',
         starLabel: '在 GitHub 上给个 Star ★',
         projectUnnamed: '未命名项目',
@@ -95,7 +107,8 @@ window.__ModuleLoader__.load({
         idle: '空闲',
         finished: '已结束',
         noWorkers: '还没有关联员工。',
-        lastReport: '最近回报',
+        reportLine: '最近回报：{status}',
+        reportLineSummary: '最近回报：{status} · {summary}',
         reminder: '已提醒 {count}/{max}',
         unlink: '解除',
         confirmUnlink: '解除与该员工的协作关联？',
@@ -104,25 +117,33 @@ window.__ModuleLoader__.load({
         statusPartial: '部分完成',
         statusBlocked: '受阻',
         statusUnreported: '未显式汇报',
+        deliveryPending: '投递中（第 {attempts} 次尝试）',
+        deliveryFailed: '投递失败：{detail}',
+        deliveryNoDetail: '投递失败（无错误详情）',
         seconds: '{count} 秒',
         minutes: '{count} 分钟',
         hours: '{count} 小时',
-        unknownError: '操作失败',
         relayTitle: '跨设备协作',
-        relayIntro: '把员工对话搬到另一台设备：ntfy.sh 免费、免部署，但消息经过公共服务器，token 只用于派生私有 topic；自建 hub 更私密。两台设备需要填同一个令牌。',
+        relayIntro: '把员工对话搬到另一台设备：ntfy.sh 免费、免部署，但消息经过公共服务器，token 只用于派生私有 topic；自建 hub 更私密。两台设备填同一个令牌、至少 8 位；hub 重启后客户端会按 instance 自动重新对齐，无需手动处理。',
         relayModeLabel: '中继模式',
         relayOff: '关闭',
         relayHub: '自建 hub',
         relayNtfy: '免费公共中继 ntfy.sh',
         relayOffHint: '关闭后不再轮询中继，令牌会保留，切回时无需重填。',
+        relayOffNoData: '未启用中继，无轮询数据',
+        relaySummaryOff: '中继：关闭（未配置）',
+        relaySummaryLine: '中继：{mode} · {health}',
+        relayRiskHub: '中继只把消息留在内存 15 分钟；对方离线超过 15 分钟可能收不到，需重新派发。',
+        relayRiskNtfy: '公共免费中继，非端到端加密；长报告会消耗配额，可能丢失。',
         relayHubUrl: 'Hub 地址',
-        relayLocalhostHint: '127.0.0.1 / localhost 只在本机可访问；另一台设备请填这台机器的局域网 IP 或 HTTPS 隧道地址。',
+        relayLocalhostHint: 'hub 缺省只监听 127.0.0.1，只有本机能连；跨设备要在启动 hub 时显式加 --host 0.0.0.0，并自行在外层加 HTTPS 隧道，这里填隧道或局域网地址。',
         relayRoom: '房间',
         relayToken: '令牌',
         relayTokenKeep: '留空保留已保存的令牌',
         relayDevice: '设备名',
         relayDeviceHint: '设备名由字母、数字、下划线或连字符组成，两台设备各用一个。',
-        relayTokenHint: '令牌不会被回显；有已保存的令牌时，留空即沿用。',
+        relayTokenHint: '令牌至少 8 位、由你自己生成，两台设备填同一个；它不会被回显，启动日志里只有 sha256 指纹。有已保存的令牌时留空即沿用。',
+        relayTokenTooShort: '令牌至少 8 位，且不能写成 true；真正的拦截在 hub 启动时，这里只是提前提示。',
         relaySave: '保存中继设置',
         relayTest: '测试连接',
         relayTestHint: '连接测试使用已保存的设置。',
@@ -132,13 +153,18 @@ window.__ModuleLoader__.load({
         relayTestOk: '连接测试通过。',
         relayStatusTitle: '中继状态',
         relayConnected: '已连接',
-        relayDisconnected: '未连接',
-        relayLastPoll: '最近轮询',
+        relayReconnecting: '断开 / 重连中',
+        relayUnknown: '未知',
+        relayNoError: '无',
+        relayLastPollLine: '最近轮询：{time}',
+        relayLastSuccessLine: '最近成功轮询：{time}',
+        relayFailureLine: '连续失败 {count} 次',
+        relayFailureUnknown: '连续失败次数未知',
         relayNever: '从未',
-        relayLastError: '最近错误',
+        lastErrorLine: '最近错误：{detail}',
         relayStatusLine: '设备 {device} · 房间 {room}',
         relayMissingHubUrl: '请填写 Hub 地址。',
-        relayMissingToken: '请填写令牌。',
+        relayMissingToken: '请填写令牌：至少 8 位，两台设备要一致。',
         relayMissingRoom: '请填写房间名。',
         aliasTitle: '本机别名',
         aliasHint: '在员工设备上把当前对话注册为别名，经理在另一台设备用「关联远端员工」把它接进来。',
@@ -157,9 +183,10 @@ window.__ModuleLoader__.load({
         remoteMissing: '请填写远端设备和别名。',
         remoteLinkDone: '已关联远端员工，接着给它派发任务。',
         stageTitle: '阶段待办（To-do）',
-        stageNoManager: '这个对话还不是项目经理。先在下方关联一个员工，或在侧栏右键该对话选择「设为项目经理并启动」，之后就能在这里预先写多个大阶段。',
         stageIntro: '先写好几个大阶段，完成一个会自动派发下一个。',
         stageEmpty: '还没有阶段。先添加几个大阶段，完成一个会自动派发下一个。',
+        stageSummaryEmpty: '阶段：还没有阶段',
+        stageSummaryLine: '阶段：共 {total} 个 · 待开始 {pending} · 进行中 {active} · 已完成 {done}',
         stageWorker: '员工',
         stageNoWorker: '还没有可用的员工，先关联一个。',
         stageAddTitle: '阶段标题',
@@ -185,8 +212,8 @@ window.__ModuleLoader__.load({
         queuePaused: '已暂停',
         queueFailed: '失败',
         queueReset: '重置队列',
-        queueLoadFailed: '读取队列失败',
-        queueLastError: '最近错误',
+        queueLoadFailedLine: '读取队列失败：{detail}',
+        queueRefreshSkipped: '队列块已跳过：有队列操作正在进行，避免覆盖你刚点的结果；稍后再点「刷新」即可。',
         stageAdded: '阶段已添加。',
         stageStarted: '阶段已开始。',
         stageFinished: '阶段已完成。',
@@ -199,8 +226,15 @@ window.__ModuleLoader__.load({
         stageStart: '开始',
         stageComplete: '完成并发下一阶段',
         stageRemove: '删除',
+        stageClear: '清空阶段',
+        stageCleared: '阶段已清空。',
+        confirmClearStages: '清空阶段队列里待开始和已完成的阶段？进行中的阶段会保留。',
+        stageBlockedPending: '这个员工本轮任务还没有回报，先验收这一轮，再开始或推进阶段。',
+        stageBlockedActive: '已有进行中的阶段：先「完成并发下一阶段」，才能开始新的阶段。',
+        stageBlockedPrevious: '请先开始或完成前一个阶段，再开始这一个。',
         menuSetManager: '设为项目经理并启动',
         menuWorkerName: '新员工名字',
+        menuWorkerDefault: '员工',
         menuFailed: '创建员工失败',
       },
       en: {
@@ -235,7 +269,10 @@ window.__ModuleLoader__.load({
           '• Stages go to workers; the conversation to-do goes to this conversation itself.',
           '',
           '⑤ Cross-device',
-          '• Self-hosted hub: run node hub.js --port 8787 --token <secret>; use a LAN IP or HTTPS tunnel; 127.0.0.1 is local only.',
+          '• Self-hosted hub: on the hub machine run node hub.js --port 8787 --token <your-secret>; the secret is yours, at least 8 characters, the same on both devices. A missing, empty, "true" or shorter token makes the hub print usage and exit non-zero.',
+          '• The hub binds 127.0.0.1 by default (this machine only); for another device start it with an explicit --host 0.0.0.0 and put an HTTPS tunnel in front.',
+          '• Startup prints only the token\'s sha256 fingerprint (first 8 chars), never the token itself — there is nothing to copy out of the log.',
+          '• After a hub restart the client re-aligns by instance on its own; no cache clearing or cursor editing is needed.',
           '• Free ntfy: same room + long token on both devices; no deployment, public server.',
           '• Worker device registers an alias; manager links device + alias; press Test connection.',
           '• Remote workers do not share files: use a common git remote/network drive, or return patches.',
@@ -245,19 +282,22 @@ window.__ModuleLoader__.load({
         ].join('\n'),
         summaryExpand: 'Expand',
         summaryCollapse: 'Collapse',
-        summaryRelayHint: 'Self-hosted hub or free ntfy.sh; both devices share room/token.',
         workSession: 'Working conversation',
         workSessionHint: 'The conversation to act on. When you create a link, it becomes the project manager.',
         messageLanguage: 'Message language',
         langZh: '中文',
         langEn: 'English',
         languageChanged: 'Message language changed; reloading…',
+        languageNotSaved: 'Language not saved: edit language in cordis.patch.yml by hand.',
         noSessions: 'No conversation is available yet. Create one in the sidebar first.',
         loading: 'Loading…',
         refresh: 'Refresh',
         busy: 'Working…',
         boardTitle: 'All tasks',
         boardSummary: '{active} active / {total} total',
+        boardReadAt: 'Read at {time}',
+        boardReadAtStale: 'Read at {time} · may be stale',
+        boardGroupManagerLine: 'Project manager: {manager}',
         noTasks: 'No collaboration task yet.',
         currentTitle: 'Current conversation',
         linkTitle: 'Link a worker',
@@ -269,7 +309,7 @@ window.__ModuleLoader__.load({
         modePermanent: 'Permanent (until unlinked)',
         modeTempShort: 'Temporary',
         modePermShort: 'Permanent',
-        projectLabel: 'Project',
+        projectLine: 'Project: {project}',
         remoteLabel: 'remote',
         starLabel: 'Star it on GitHub ★',
         projectUnnamed: 'Unnamed project',
@@ -292,7 +332,8 @@ window.__ModuleLoader__.load({
         idle: 'Idle',
         finished: 'Finished',
         noWorkers: 'No worker linked yet.',
-        lastReport: 'Latest report',
+        reportLine: 'Latest report: {status}',
+        reportLineSummary: 'Latest report: {status} · {summary}',
         reminder: 'reminder {count}/{max}',
         unlink: 'Unlink',
         confirmUnlink: 'Remove the link to this worker?',
@@ -301,25 +342,33 @@ window.__ModuleLoader__.load({
         statusPartial: 'Partially done',
         statusBlocked: 'Blocked',
         statusUnreported: 'No explicit report',
+        deliveryPending: 'Delivering (attempt {attempts})',
+        deliveryFailed: 'Delivery failed: {detail}',
+        deliveryNoDetail: 'Delivery failed (no error detail)',
         seconds: '{count}s',
         minutes: '{count}m',
         hours: '{count}h',
-        unknownError: 'The operation failed',
         relayTitle: 'Cross-device relay',
-        relayIntro: 'Move a worker conversation to another machine. ntfy.sh is free and needs no deployment, but messages pass through a public server and the token only derives a private topic; a self-hosted hub is more private. Both devices use the same token.',
+        relayIntro: 'Move a worker conversation to another machine. ntfy.sh is free and needs no deployment, but messages pass through a public server and the token only derives a private topic; a self-hosted hub is more private. Both devices use the same token, at least 8 characters; after a hub restart the client re-aligns by instance with no manual step.',
         relayModeLabel: 'Relay mode',
         relayOff: 'Off',
         relayHub: 'Self-hosted hub',
         relayNtfy: 'Free public relay ntfy.sh',
         relayOffHint: 'Turning it off stops polling and keeps the token for next time.',
+        relayOffNoData: 'Relay is off; no poll data',
+        relaySummaryOff: 'Relay: off (not configured)',
+        relaySummaryLine: 'Relay: {mode} · {health}',
+        relayRiskHub: 'The relay keeps messages in memory for 15 minutes only; a peer offline for longer may miss them and the round has to be dispatched again.',
+        relayRiskNtfy: 'Public free relay, not end-to-end encrypted; long reports use quota and may be lost.',
         relayHubUrl: 'Hub URL',
-        relayLocalhostHint: '127.0.0.1 / localhost only works on this machine; on another device use this machine’s LAN address or an HTTPS tunnel URL.',
+        relayLocalhostHint: 'The hub binds 127.0.0.1 by default, so only this machine can connect; for another device start it with --host 0.0.0.0 and put an HTTPS tunnel in front, then enter that tunnel or LAN address here.',
         relayRoom: 'Room',
         relayToken: 'Token',
         relayTokenKeep: 'Leave blank to keep the saved token',
         relayDevice: 'Device name',
         relayDeviceHint: 'A device name uses letters, digits, underscore or hyphen; one per machine.',
-        relayTokenHint: 'The token is never echoed back; leave it blank to reuse a saved one.',
+        relayTokenHint: 'The token is yours, at least 8 characters, the same on both devices. It is never echoed back and the startup log shows only its sha256 fingerprint. Leave it blank to reuse a saved one.',
+        relayTokenTooShort: 'The token needs at least 8 characters and cannot be "true"; the hub is the real gate at startup, this is only an early warning.',
         relaySave: 'Save relay settings',
         relayTest: 'Test connection',
         relayTestHint: 'The test uses the saved settings.',
@@ -329,13 +378,18 @@ window.__ModuleLoader__.load({
         relayTestOk: 'Connection test passed.',
         relayStatusTitle: 'Relay status',
         relayConnected: 'Connected',
-        relayDisconnected: 'Not connected',
-        relayLastPoll: 'Last poll',
+        relayReconnecting: 'Disconnected / reconnecting',
+        relayUnknown: 'Unknown',
+        relayNoError: 'none',
+        relayLastPollLine: 'Last poll: {time}',
+        relayLastSuccessLine: 'Last successful poll: {time}',
+        relayFailureLine: '{count} consecutive failures',
+        relayFailureUnknown: 'Consecutive failures: unknown',
         relayNever: 'never',
-        relayLastError: 'Last error',
+        lastErrorLine: 'Last error: {detail}',
         relayStatusLine: 'Device {device} · room {room}',
         relayMissingHubUrl: 'Enter the hub URL.',
-        relayMissingToken: 'Enter the token.',
+        relayMissingToken: 'Enter the token: at least 8 characters, identical on both devices.',
         relayMissingRoom: 'Enter a room name.',
         aliasTitle: 'Local aliases',
         aliasHint: 'Register this conversation as an alias on the worker device; the manager links it from the other machine.',
@@ -354,9 +408,10 @@ window.__ModuleLoader__.load({
         remoteMissing: 'Enter the remote device and alias.',
         remoteLinkDone: 'Remote worker linked; dispatch a task next.',
         stageTitle: 'To-do list',
-        stageNoManager: 'This conversation is not a project manager yet. Link a worker below, or right-click the conversation in the sidebar and choose "Set as project manager (start)"; then you can pre-write multiple stages here.',
         stageIntro: 'Write a few large stages up front; completing one dispatches the next automatically.',
         stageEmpty: 'No stage yet. Add a few large stages; completing one dispatches the next automatically.',
+        stageSummaryEmpty: 'Stages: none yet',
+        stageSummaryLine: 'Stages: {total} total · {pending} pending · {active} active · {done} done',
         stageWorker: 'Worker',
         stageNoWorker: 'No worker available; link one first.',
         stageAddTitle: 'Stage title',
@@ -382,8 +437,8 @@ window.__ModuleLoader__.load({
         queuePaused: 'Paused',
         queueFailed: 'Failed',
         queueReset: 'Reset queue',
-        queueLoadFailed: 'Failed to load the queue',
-        queueLastError: 'Last error',
+        queueLoadFailedLine: 'Failed to load the queue: {detail}',
+        queueRefreshSkipped: 'Queue block skipped: a queue action is running, so its result was not overwritten. Refresh again shortly.',
         stageAdded: 'Stage added.',
         stageStarted: 'Stage started.',
         stageFinished: 'Stage finished.',
@@ -396,8 +451,15 @@ window.__ModuleLoader__.load({
         stageStart: 'Start',
         stageComplete: 'Complete and dispatch next',
         stageRemove: 'Remove',
+        stageClear: 'Clear stages',
+        stageCleared: 'Stages cleared.',
+        confirmClearStages: 'Clear pending and finished stages? The active stage is kept.',
+        stageBlockedPending: 'This worker has an unreported round; review it before starting or advancing a stage.',
+        stageBlockedActive: 'A stage is already active; complete it before starting another.',
+        stageBlockedPrevious: 'Start or finish the previous stage first.',
         menuSetManager: 'Set as project manager (start)',
         menuWorkerName: 'New worker name',
+        menuWorkerDefault: 'Worker',
         menuFailed: 'Could not create the worker',
       },
     }
@@ -405,11 +467,13 @@ window.__ModuleLoader__.load({
     const S = {
       page: { maxWidth: 820, display: 'flex', flexDirection: 'column', gap: 18, color: 'var(--dsw-alias-label-primary)', fontSize: 13, lineHeight: 1.55 },
       title: { margin: 0, fontSize: 18, fontWeight: 600 },
-      intro: { margin: 0, color: 'var(--dsw-alias-label-secondary)' },
+      introText: { margin: 0, color: 'var(--dsw-alias-label-secondary)' },
+      emptyHint: { margin: 0, color: 'var(--dsw-alias-label-secondary)' },
       hint: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12, margin: 0 },
       card: { display: 'flex', flexDirection: 'column', gap: 12, padding: 16, border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 12, background: 'var(--dsw-alias-bg-layer-1)' },
       cardHead: { display: 'flex', gap: 8, alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap' },
       cardTitle: { margin: 0, fontSize: 14, fontWeight: 600 },
+      sectionTitle: { margin: 0, fontSize: 14, fontWeight: 600 },
       row: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
       label: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
       input: { width: '100%', boxSizing: 'border-box', padding: '8px 10px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)', fontSize: 13, fontFamily: 'inherit' },
@@ -513,8 +577,12 @@ window.__ModuleLoader__.load({
       const [queueBusy, setQueueBusy] = React.useState(false)
       const [showGuide, setShowGuide] = React.useState(false)
       const [showRelay, setShowRelay] = React.useState(false)
+      const [showStage, setShowStage] = React.useState(false)
       const [showBoard, setShowBoard] = React.useState(false)
       const [queueError, setQueueError] = React.useState(null)
+      const [queueSkipped, setQueueSkipped] = React.useState(false)
+      const [boardReadAt, setBoardReadAt] = React.useState(null)
+      const [boardStale, setBoardStale] = React.useState(false)
       const commandsRef = React.useRef(commands)
       commandsRef.current = commands
       const workIdRef = React.useRef(workId)
@@ -530,7 +598,12 @@ window.__ModuleLoader__.load({
 
       const loadBoard = React.useCallback(async (sessionId) => {
         const value = await runCommand(commandsRef.current, sessionId, '/collab tasks')
-        setBoard(value)
+        // A slow answer for a conversation the person already left must not overwrite the newer board.
+        if (workIdRef.current === sessionId) {
+          setBoard(value)
+          setBoardReadAt(Date.now())
+          setBoardStale(false)
+        }
         return value
       }, [])
 
@@ -541,6 +614,8 @@ window.__ModuleLoader__.load({
         setError(null)
         setNotice(null)
         setBoard(null)
+        setBoardReadAt(null)
+        setBoardStale(false)
         loadBoard(workId)
           .then((value) => {
             if (!cancelled) setBoard(value)
@@ -555,6 +630,37 @@ window.__ModuleLoader__.load({
           })
         return () => {
           cancelled = true
+        }
+      }, [workId, loadBoard])
+
+      // One single-shot timer per snapshot flips the stale marker; it is not a poll and is cleared on unmount.
+      React.useEffect(() => {
+        if (boardReadAt === null) return undefined
+        const remaining = BOARD_STALE_MS - (Date.now() - boardReadAt)
+        if (remaining <= 0) {
+          setBoardStale(true)
+          return undefined
+        }
+        const handle = setTimeout(() => setBoardStale(true), remaining)
+        return () => clearTimeout(handle)
+      }, [boardReadAt])
+
+      // Re-read the board once when the page becomes visible again or the window regains focus.
+      React.useEffect(() => {
+        if (workId === undefined) return undefined
+        if (typeof document === 'undefined' || typeof window === 'undefined') return undefined
+        const reload = () => {
+          if (document.visibilityState === 'hidden') return
+          void loadBoard(workId).catch(() => undefined)
+        }
+        const onVisibility = () => {
+          if (document.visibilityState === 'visible') reload()
+        }
+        document.addEventListener('visibilitychange', onVisibility)
+        window.addEventListener('focus', reload)
+        return () => {
+          document.removeEventListener('visibilitychange', onVisibility)
+          window.removeEventListener('focus', reload)
         }
       }, [workId, loadBoard])
 
@@ -604,7 +710,9 @@ window.__ModuleLoader__.load({
         setError(null)
         try {
           await loadBoard(workId)
-          if (!queueBusy) await readQueue(workId)
+          // Read the queue block too, but never clobber a queue action that is still in flight:
+          // a quiet read drops its own result (and says so) when a newer operation has taken over.
+          await readQueue(workId, undefined, { quiet: true })
           const relay = await readRelay(workId).catch(() => null)
           if (relay !== null && relay.mode !== 'off') await loadAliases(workId).catch(() => undefined)
         } catch (cause) {
@@ -628,7 +736,7 @@ window.__ModuleLoader__.load({
         try {
           const next = await loadBoard(workId)
           if (next === null || next === undefined || next.language !== code) {
-            setError('语言未保存：请手动修改 cordis.patch.yml 里的 language。')
+            setError(t('languageNotSaved'))
           }
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
@@ -678,17 +786,26 @@ window.__ModuleLoader__.load({
         return value
       }
 
-      /** Read one session's queue; stale session responses are discarded. */
-      const readQueue = async (sessionId, isCancelled) => {
-        const seq = ++queueReadSeq.current
-        const stale = () => (typeof isCancelled === 'function' && isCancelled())
-          || workIdRef.current !== sessionId || seq !== queueReadSeq.current
+      /**
+       * Read one session's queue; stale session responses are discarded.
+       * A quiet read does not claim the sequence, so it can never overwrite a queue action that is
+       * still in flight: when that happens it reports the skip instead of applying older data.
+       */
+      const readQueue = async (sessionId, isCancelled, options) => {
+        const quiet = options !== undefined && options !== null && options.quiet === true
+        const seq = quiet ? queueReadSeq.current : ++queueReadSeq.current
+        const cancelled = () => typeof isCancelled === 'function' && isCancelled()
+        const stale = () => cancelled() || workIdRef.current !== sessionId || seq !== queueReadSeq.current
         try {
           const value = await runCommand(commandsRef.current, sessionId, '/collab queue {"action":"list"}')
-          if (value !== null && typeof value === 'object' && Array.isArray(value.items)
-            && value.sessionId === sessionId && !stale()) {
-            setQueue(value)
-            setQueueError(null)
+          if (value !== null && typeof value === 'object' && Array.isArray(value.items) && value.sessionId === sessionId) {
+            if (!stale()) {
+              setQueue(value)
+              setQueueError(null)
+              setQueueSkipped(false)
+            } else if (quiet && !cancelled() && workIdRef.current === sessionId) {
+              setQueueSkipped(true)
+            }
           }
           return value
         } catch (cause) {
@@ -714,6 +831,7 @@ window.__ModuleLoader__.load({
           if (current && value !== null && typeof value === 'object' && Array.isArray(value.items) && value.sessionId === sessionId) {
             setQueue(value)
             setQueueError(null)
+            setQueueSkipped(false)
           }
           if (action === 'add' && current) {
             setQueueTitle('')
@@ -732,11 +850,13 @@ window.__ModuleLoader__.load({
         if (workId === undefined) {
           setQueue(null)
           setQueueError(null)
+          setQueueSkipped(false)
           return undefined
         }
         let cancelled = false
         setQueue(null)
         setQueueError(null)
+        setQueueSkipped(false)
         void readQueue(workId, () => cancelled)
         return () => {
           cancelled = true
@@ -767,6 +887,11 @@ window.__ModuleLoader__.load({
         const keepToken = token === '' && relayState !== null && relayState.hasToken === true
         if (mode === 'hub' && relayHubUrl.trim() === '') {
           setRelayError(t('relayMissingHubUrl'))
+          return
+        }
+        // Same floor the hub enforces at startup: at least 8 characters, never the literal "true".
+        if (mode !== 'off' && token !== '' && (token.length < 8 || token === 'true')) {
+          setRelayError(t('relayTokenTooShort'))
           return
         }
         if (mode !== 'off' && token === '' && !keepToken) {
@@ -914,10 +1039,24 @@ window.__ModuleLoader__.load({
 
       const stageLink = managed.find((link) => stageRef(link) === stageWorker) ?? (managed.length === 0 ? undefined : managed[0])
       const stageList = stageLink !== undefined && Array.isArray(stageLink.stages) ? stageLink.stages : []
+      const stagePendingRound = stageLink !== undefined && stageLink.pending !== null && stageLink.pending !== undefined
+      const stageHasActive = stageList.some((stage) => stage.status === 'active')
+      const stageStartBlocked = stagePendingRound
+        ? t('stageBlockedPending')
+        : stageHasActive ? t('stageBlockedActive') : null
+      const stageCompleteBlocked = stagePendingRound ? t('stageBlockedPending') : null
+      /** Only the first pending stage may start; the host always dispatches the first one anyway. */
+      const firstPendingIndex = stageList.findIndex((stage) => stage.status === 'pending')
       const stageStatusOf = (value) => {
         if (value === 'active') return { label: t('stageStatusActive'), color: 'var(--dsw-alias-state-success-primary)' }
         if (value === 'done') return { label: t('stageStatusDone'), color: 'var(--dsw-alias-label-secondary)' }
         return { label: t('stageStatusPending'), color: 'var(--dsw-alias-state-warn-primary)' }
+      }
+      const clearStages = () => {
+        if (workId === undefined || stageLink === undefined) return
+        if (!stageList.some((stage) => stage.status !== 'active')) return
+        if (typeof window.confirm === 'function' && !window.confirm(t('confirmClearStages'))) return
+        void runAction(`/collab stage ${JSON.stringify({ action: 'clear', worker: stageRef(stageLink) })}`, t('stageCleared'))
       }
       const runStage = (payload) => {
         if (workId === undefined || stageLink === undefined) return
@@ -959,6 +1098,56 @@ window.__ModuleLoader__.load({
         const wait = formatWait(link.waitedSeconds)
         return wait === '' ? base : `${base} · ${t('waited', { time: wait })}`
       }
+      const reportText = (report) => {
+        if (report === null || report === undefined) return ''
+        const status = statusText(report.status)
+        const summary = typeof report.summary === 'string' ? report.summary : ''
+        return summary === '' ? t('reportLine', { status }) : t('reportLineSummary', { status, summary })
+      }
+      /** Normalised delivery state; the field is optional, so a missing or unknown one renders nothing. */
+      const linkDelivery = (link) => {
+        if (link === null || typeof link !== 'object') return null
+        const value = link.delivery
+        if (value === null || typeof value !== 'object') return null
+        const state = typeof value.state === 'string' ? value.state : 'none'
+        if (state !== 'pending' && state !== 'failed') return null
+        return {
+          state,
+          attempts: Number.isFinite(value.attempts) ? value.attempts : 0,
+          lastError: typeof value.lastError === 'string' ? value.lastError : '',
+        }
+      }
+      const deliveryLine = (link) => {
+        const delivery = linkDelivery(link)
+        if (delivery === null) return null
+        if (delivery.state === 'pending') {
+          return h('div', { style: { ...S.badge, alignSelf: 'flex-start', color: 'var(--dsw-alias-state-warn-primary)' } }, t('deliveryPending', { attempts: delivery.attempts }))
+        }
+        const detail = delivery.lastError.trim()
+        const text = detail === ''
+          ? t('deliveryNoDetail')
+          : t('deliveryFailed', { detail: detail.length > 120 ? `${detail.slice(0, 120)}…` : detail })
+        return h('div', { style: { ...S.muted, color: 'var(--dsw-alias-state-error-primary)' } }, text)
+      }
+      /** Pending-round line, shared by the board row, the manager's worker row and the worker card. */
+      const pendingRow = (pending) => (pending === null || pending === undefined
+        ? null
+        : h('p', { style: S.taskText }, pending.task))
+      /** Latest-report line, shared by the same three places. */
+      const reportRow = (report) => (report === null || report === undefined
+        ? null
+        : h('div', { style: S.muted }, reportText(report)))
+      /**
+       * One card header: title on the left (with optional chips beside it) and optional actions on the right.
+       * Every card head goes through here so the cards cannot drift apart.
+       */
+      const cardHeadView = (title, actions, chips) => h('div', { style: S.cardHead },
+        chips === undefined || chips === null || chips.length === 0
+          ? h('h3', { style: S.cardTitle }, title)
+          : h('div', { style: S.row }, h('h3', { style: S.cardTitle }, title), ...chips),
+        actions === undefined || actions === null ? null : actions)
+      /** The one non-card section heading on the page (above the current-conversation card). */
+      const sectionTitleView = (text) => h('h3', { style: S.sectionTitle }, text)
 
       const starLink = h('a', {
         href: 'https://github.com/awa1231/dsh-collab-pair',
@@ -970,7 +1159,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' } },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } },
             h('h2', { style: S.title }, t('title')),
-            h('p', { style: S.intro }, t('intro')),
+            h('p', { style: S.introText }, t('intro')),
           ),
           starLink,
         ),
@@ -985,7 +1174,7 @@ window.__ModuleLoader__.load({
               },
               sessions.length === 0
                 ? h('option', { value: '' }, t('noSessions'))
-                : sessions.map((row) => h('option', { key: row.id, value: row.id }, `${row.title}${row.running ? ' · ●' : ''}`))),
+                : sessions.map((row) => h('option', { key: row.id, value: row.id }, `${row.title}${row.running && !boardStale ? ' · ●' : ''}`))),
             ),
             h('label', { style: S.label }, t('messageLanguage'),
               h('select', {
@@ -998,8 +1187,9 @@ window.__ModuleLoader__.load({
               h('option', { value: 'en' }, t('langEn'))),
             ),
           ),
+          h('p', { style: S.hint }, t('workSessionHint')),
           h('div', { style: S.row },
-            h('button', { type: 'button', style: S.secondary, disabled: busy || queueBusy || workId === undefined, onClick: () => void refresh() }, t('refresh')),
+            h('button', { type: 'button', style: S.secondary, disabled: busy || workId === undefined, onClick: () => void refresh() }, t('refresh')),
             busy ? h('span', { style: S.muted }, t('busy')) : null,
           ),
         ),
@@ -1013,10 +1203,7 @@ window.__ModuleLoader__.load({
         : null
 
       const quickGuide = h('div', { style: S.card },
-        h('div', { style: S.cardHead },
-          h('h3', { style: S.cardTitle }, t('guideTitle')),
-          h('button', { type: 'button', style: S.secondary, onClick: () => setShowGuide(!showGuide) }, showGuide ? t('guideLess') : t('guideMore')),
-        ),
+        cardHeadView(t('guideTitle'), h('button', { type: 'button', style: S.secondary, onClick: () => setShowGuide(!showGuide) }, showGuide ? t('guideLess') : t('guideMore'))),
         h('ol', { style: { margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
           h('li', null, t('guideStep1')),
           h('li', null, t('guideStep2')),
@@ -1041,12 +1228,8 @@ window.__ModuleLoader__.load({
             h('div', { style: S.muted },
               `${link.remote ? `${t('remoteLabel')} ${link.remote.device}/${link.remote.alias} · ` : ''}${link.managerTitle || link.manager} · ${roundText(link)}${reminderText(link)} · ${modeText(link)}`,
             ),
-            link.pending === null || link.pending === undefined
-              ? null
-              : h('p', { style: S.taskText }, link.pending.task),
-            link.lastReport === null || link.lastReport === undefined
-              ? null
-              : h('div', { style: S.muted }, `${t('lastReport')}：${statusText(link.lastReport.status)}${link.lastReport.summary ? ` · ${link.lastReport.summary}` : ''}`),
+            pendingRow(link.pending),
+            reportRow(link.lastReport),
           ),
           stateBadge(state),
         )
@@ -1060,6 +1243,61 @@ window.__ModuleLoader__.load({
       }
       const relayReady = relayState !== null && typeof relayState === 'object' && relayState.mode !== 'off'
       const relayField = (value) => (busy || relayBusy || workId === undefined)
+      /** The hub refuses tokens shorter than 8 characters or the literal "true", so warn before saving. */
+      const relayTokenDraft = relayToken.trim()
+      const relayTokenInvalid = relayTokenDraft !== '' && (relayTokenDraft.length < 8 || relayTokenDraft === 'true')
+      const boardTimeText = boardReadAt === null ? '' : new Date(boardReadAt).toLocaleTimeString()
+      const boardFreshness = boardReadAt === null
+        ? null
+        : h('span', {
+          style: boardStale ? { ...S.badge, color: 'var(--dsw-alias-state-warn-primary)' } : S.muted,
+        }, boardStale
+          ? t('boardReadAtStale', { time: boardTimeText })
+          : t('boardReadAt', { time: boardTimeText }))
+
+      /** One source of truth for the board counters, so the collapsed and expanded headers agree. */
+      const boardCounts = board === null
+        ? null
+        : {
+          active: typeof board.activeCount === 'number' ? board.activeCount : activeLinks.length,
+          total: typeof board.totalCount === 'number' ? board.totalCount : links.length,
+        }
+      const boardCountsView = h('span', { style: S.muted }, boardCounts === null
+        ? t('loading')
+        : t('boardSummary', { active: boardCounts.active, total: boardCounts.total }))
+
+      // The host returns the relay status fields flat (index.js relayStatus()); a nested relayStatus
+      // object is accepted too. A field the host does not send is shown as unknown, never as undefined.
+      const relayStatus = relayState !== null && relayState.relayStatus !== null && typeof relayState.relayStatus === 'object'
+        ? relayState.relayStatus
+        : relayState
+      const relayHasField = (key) => relayStatus !== null && typeof relayStatus === 'object' && key in relayStatus
+      const relayModeOff = relayState === null || relayState.mode === 'off'
+      const relayFailures = relayHasField('consecutiveFailures') && Number.isFinite(relayStatus.consecutiveFailures)
+        ? relayStatus.consecutiveFailures
+        : null
+      // connected=false, or three failures in a row, both mean the relay is not usable right now.
+      const relayHealth = relayStatus === null
+        ? 'unknown'
+        : relayFailures !== null && relayFailures >= RELAY_FAILURE_THRESHOLD
+          ? 'reconnecting'
+          : relayHasField('connected')
+            ? (relayStatus.connected === true ? 'connected' : 'reconnecting')
+            : 'unknown'
+      const relayHealthLabel = relayHealth === 'connected'
+        ? t('relayConnected')
+        : relayHealth === 'reconnecting' ? t('relayReconnecting') : t('relayUnknown')
+      const relayHealthColor = relayHealth === 'connected'
+        ? 'var(--dsw-alias-state-success-primary)'
+        : relayHealth === 'reconnecting' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)'
+      const relayLastSuccessAt = relayHasField('lastSuccessfulPollAt') && typeof relayStatus.lastSuccessfulPollAt === 'string' && relayStatus.lastSuccessfulPollAt !== ''
+        ? relayStatus.lastSuccessfulPollAt
+        : ''
+      const relayLegacyPollAt = relayHasField('lastPollAt') && typeof relayStatus.lastPollAt === 'string' ? relayStatus.lastPollAt : ''
+      const relayErrorText = relayHasField('lastError') && typeof relayStatus.lastError === 'string' && relayStatus.lastError.trim() !== ''
+        ? relayStatus.lastError
+        : ''
+      const relayErrorKnown = relayHasField('lastError')
 
       const relayStatusView = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
         h('div', { style: S.muted }, t('relayStatusTitle')),
@@ -1067,25 +1305,36 @@ window.__ModuleLoader__.load({
           ? h('div', { style: S.muted }, t('loading'))
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
             h('div', { style: S.row },
-              h('span', { style: S.badge }, relayModeText(relayState.mode)),
-              h('span', { style: { ...S.badge, color: relayState.connected === true ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-label-secondary)' } }, relayState.connected === true ? t('relayConnected') : t('relayDisconnected')),
+              h('span', { style: S.badge }, typeof relayState.mode === 'string' ? relayModeText(relayState.mode) : t('relayUnknown')),
+              relayModeOff ? null : h('span', { style: { ...S.badge, color: relayHealthColor } }, relayHealthLabel),
             ),
             h('div', { style: S.muted }, t('relayStatusLine', {
-              device: typeof relayState.device === 'string' && relayState.device !== '' ? relayState.device : '-',
-              room: typeof relayState.room === 'string' && relayState.room !== '' ? relayState.room : '-',
+              device: typeof relayState.device === 'string' && relayState.device !== '' ? relayState.device : t('relayUnknown'),
+              room: typeof relayState.room === 'string' && relayState.room !== '' ? relayState.room : t('relayUnknown'),
             })),
-            h('div', { style: S.muted }, `${t('relayLastPoll')}：${relayTimeText(relayState.lastPollAt)}`),
-            typeof relayState.lastError === 'string' && relayState.lastError !== ''
-              ? h('div', { style: { ...S.muted, color: 'var(--dsw-alias-state-warn-primary)' } }, `${t('relayLastError')}：${relayState.lastError}`)
-              : null,
+            relayModeOff
+              ? h('div', { style: S.muted }, t('relayOffNoData'))
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                h('div', { style: S.muted }, relayLastSuccessAt !== ''
+                  ? t('relayLastSuccessLine', { time: relayTimeText(relayLastSuccessAt) })
+                  : relayLegacyPollAt !== ''
+                    ? t('relayLastPollLine', { time: relayTimeText(relayLegacyPollAt) })
+                    : t('relayLastSuccessLine', { time: t('relayUnknown') })),
+                h('div', { style: S.muted }, relayFailures === null
+                  ? t('relayFailureUnknown')
+                  : t('relayFailureLine', { count: relayFailures })),
+                h('div', {
+                  style: relayErrorText === '' ? S.muted : { ...S.muted, color: 'var(--dsw-alias-state-warn-primary)' },
+                }, t('lastErrorLine', {
+                  detail: relayErrorText !== '' ? relayErrorText : relayErrorKnown ? t('relayNoError') : t('relayUnknown'),
+                })),
+              ),
           ),
       )
 
       const relayCard = h('div', { style: S.card },
-        h('div', { style: S.cardHead },
-          h('h3', { style: S.cardTitle }, t('relayTitle')),
-          h('button', { type: 'button', style: S.secondary, onClick: () => setShowRelay(false) }, t('summaryCollapse')),
-        ),
+        cardHeadView(t('relayTitle'), h('button', { type: 'button', style: S.secondary, onClick: () => setShowRelay(false) }, t('summaryCollapse'))),
+        h('p', { style: S.hint }, t('relayIntro')),
         h('label', { style: S.label }, t('relayModeLabel'),
           h('select', {
             style: S.input,
@@ -1097,6 +1346,8 @@ window.__ModuleLoader__.load({
           h('option', { value: 'hub' }, t('relayHub')),
           h('option', { value: 'ntfy' }, t('relayNtfy'))),
         ),
+        relayMode === 'hub' ? h('p', { style: S.hint }, t('relayRiskHub')) : null,
+        relayMode === 'ntfy' ? h('p', { style: S.hint }, t('relayRiskNtfy')) : null,
         relayMode === 'off' ? h('div', { style: S.hint }, t('relayOffHint')) : null,
         relayMode === 'hub'
           ? h('label', { style: S.label }, t('relayHubUrl'),
@@ -1132,6 +1383,9 @@ window.__ModuleLoader__.load({
                 onChange: (event) => setRelayToken(event.target.value),
               })),
           ),
+        relayMode !== 'off' && relayTokenInvalid
+          ? h('p', { style: { ...S.hint, color: 'var(--dsw-alias-state-warn-primary)' } }, t('relayTokenTooShort'))
+          : null,
         h('label', { style: S.label }, t('relayDevice'),
           h('input', {
             style: S.input,
@@ -1142,7 +1396,7 @@ window.__ModuleLoader__.load({
         h('div', { style: S.hint }, t('relayDeviceHint')),
         relayMode === 'off' ? null : h('div', { style: S.hint }, t('relayTokenHint')),
         h('div', { style: S.row },
-          h('button', { type: 'button', style: S.primary, disabled: relayField(), onClick: () => void saveRelay() }, t('relaySave')),
+          h('button', { type: 'button', style: S.primary, disabled: relayField() || relayTokenInvalid, onClick: () => void saveRelay() }, t('relaySave')),
           h('button', { type: 'button', style: S.secondary, disabled: relayField() || !relayReady, onClick: () => void testRelay() }, t('relayTest')),
           relayBusy ? h('span', { style: S.muted }, t('busy')) : null,
         ),
@@ -1223,102 +1477,142 @@ window.__ModuleLoader__.load({
 
       const stageRow = (stage, index) => {
         const status = stageStatusOf(stage.status)
+        const isFirstPending = stage.status === 'pending' && index === firstPendingIndex
+        const startBlockedReason = stageStartBlocked !== null
+          ? stageStartBlocked
+          : isFirstPending ? null : t('stageBlockedPrevious')
+        const stageSummary = typeof stage.summary === 'string' ? stage.summary.trim() : ''
         return h('div', { key: typeof stage.id === 'string' ? stage.id : String(index), style: S.taskRow },
           h('div', { style: S.taskMain },
             h('div', { style: S.taskTitle }, `${index + 1}. ${typeof stage.title === 'string' && stage.title !== '' ? stage.title : t('stageUntitled')}`),
             h('p', { style: S.taskText }, typeof stage.prompt === 'string' && stage.prompt !== '' ? stage.prompt : t('stagePromptEmpty')),
-            stage.status === 'done' && typeof stage.summary === 'string' && stage.summary !== ''
-              ? h('div', { style: S.muted }, stage.summary)
+            stage.status === 'done' && stageSummary !== ''
+              ? h('div', { style: S.muted }, stageSummary)
               : null,
           ),
           h('div', { style: S.row },
             h('span', { style: { ...S.badge, color: status.color } }, status.label),
             stage.status === 'pending'
-              ? h('button', { type: 'button', style: S.secondary, disabled: busy, onClick: () => void runStage({ action: 'start' }) }, t('stageStart'))
+              ? h('button', {
+                type: 'button',
+                style: S.secondary,
+                disabled: busy || startBlockedReason !== null,
+                title: startBlockedReason === null ? undefined : startBlockedReason,
+                onClick: () => void runStage({ action: 'start' }),
+              }, t('stageStart'))
               : null,
             stage.status === 'pending'
               ? h('button', { type: 'button', style: S.danger, disabled: busy, onClick: () => void runStage({ action: 'remove', index: index + 1 }) }, t('stageRemove'))
               : null,
             stage.status === 'active'
-              ? h('button', { type: 'button', style: S.primary, disabled: busy, onClick: () => void runStage({ action: 'complete' }) }, t('stageComplete'))
+              ? h('button', {
+                type: 'button',
+                style: S.primary,
+                disabled: busy || stageCompleteBlocked !== null,
+                title: stageCompleteBlocked === null ? undefined : stageCompleteBlocked,
+                onClick: () => void runStage({ action: 'complete' }),
+              }, t('stageComplete'))
               : null,
           ),
         )
       }
 
-      const stageCard = role !== 'manager' ? null : h('div', { style: S.card },
-        h('div', { style: S.cardHead },
-          h('h3', { style: S.cardTitle }, t('stageTitle')),
-          h('span', { style: S.muted }, t('stageIntro')),
-        ),
-        role !== 'manager'
-          ? h('p', { style: S.intro }, t('stageNoManager'))
-          : managed.length === 0
-            ? h('p', { style: S.intro }, t('stageNoWorker'))
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-              h('label', { style: S.label }, t('stageWorker'),
-                h('select', {
-                  style: S.input,
-                  value: stageLink === undefined ? '' : stageRef(stageLink),
-                  disabled: busy,
-                  onChange: (event) => {
-                    setStageWorker(event.target.value)
-                    setStageTitle('')
-                    setStagePrompt('')
-                    setStageAcceptance('')
-                  },
-                },
-                managed.map((link) => h('option', { key: stageRef(link), value: stageRef(link) },
-                  link.remote !== null && link.remote !== undefined
-                    ? `${link.workerTitle || link.worker} · ${t('remoteLabel')}`
-                    : link.workerTitle || link.worker))),
-              ),
-              h('label', { style: S.label }, t('stageAddTitle'),
-                h('input', {
-                  style: S.input,
-                  value: stageTitle,
-                  disabled: busy,
-                  onChange: (event) => setStageTitle(event.target.value),
-                })),
-              h('label', { style: S.label }, t('stagePrompt'),
-                h('textarea', {
-                  style: { ...S.input, minHeight: 88, resize: 'vertical' },
-                  value: stagePrompt,
-                  disabled: busy,
-                  onChange: (event) => setStagePrompt(event.target.value),
-                })),
-              h('label', { style: S.label }, t('stageAcceptance'),
-                h('textarea', {
-                  style: { ...S.input, minHeight: 56, resize: 'vertical' },
-                  value: stageAcceptance,
-                  disabled: busy,
-                  onChange: (event) => setStageAcceptance(event.target.value),
-                })),
-              h('div', { style: S.row },
-                h('button', {
-                  type: 'button',
-                  style: S.primary,
-                  disabled: busy || stagePrompt.trim() === '',
-                  onClick: () => void addStage(),
-                }, t('stageAdd')),
-              ),
-              stageList.length === 0
-                ? h('p', { style: S.intro }, t('stageEmpty'))
-                : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, stageList.map(stageRow)),
-            ),
+      const stageBody = managed.length === 0
+        ? h('p', { style: S.emptyHint }, t('stageNoWorker'))
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+          h('label', { style: S.label }, t('stageWorker'),
+            h('select', {
+              style: S.input,
+              value: stageLink === undefined ? '' : stageRef(stageLink),
+              disabled: busy,
+              onChange: (event) => {
+                setStageWorker(event.target.value)
+                setStageTitle('')
+                setStagePrompt('')
+                setStageAcceptance('')
+              },
+            },
+            managed.map((link) => h('option', { key: stageRef(link), value: stageRef(link) },
+              link.remote !== null && link.remote !== undefined
+                ? `${link.workerTitle || link.worker} · ${t('remoteLabel')}`
+                : link.workerTitle || link.worker))),
+          ),
+          h('label', { style: S.label }, t('stageAddTitle'),
+            h('input', {
+              style: S.input,
+              value: stageTitle,
+              disabled: busy,
+              onChange: (event) => setStageTitle(event.target.value),
+            })),
+          h('label', { style: S.label }, t('stagePrompt'),
+            h('textarea', {
+              style: { ...S.input, minHeight: 88, resize: 'vertical' },
+              value: stagePrompt,
+              disabled: busy,
+              onChange: (event) => setStagePrompt(event.target.value),
+            })),
+          h('label', { style: S.label }, t('stageAcceptance'),
+            h('textarea', {
+              style: { ...S.input, minHeight: 56, resize: 'vertical' },
+              value: stageAcceptance,
+              disabled: busy,
+              onChange: (event) => setStageAcceptance(event.target.value),
+            })),
+          h('div', { style: S.row },
+            h('button', {
+              type: 'button',
+              style: S.primary,
+              disabled: busy || stagePrompt.trim() === '',
+              onClick: () => void addStage(),
+            }, t('stageAdd')),
+            h('button', {
+              type: 'button',
+              style: S.danger,
+              disabled: busy || !stageList.some((stage) => stage.status !== 'active'),
+              onClick: clearStages,
+            }, t('stageClear')),
+          ),
+          stageList.length === 0
+            ? h('p', { style: S.emptyHint }, t('stageEmpty'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              stageStartBlocked === null ? null : h('p', { style: S.hint }, stageStartBlocked),
+              stageList.map(stageRow)),
         )
+      /** Collapsed stage card shows a one-line count instead of the whole form. */
+      const stageSummaryText = stageList.length === 0
+        ? t('stageSummaryEmpty')
+        : t('stageSummaryLine', {
+          total: stageList.length,
+          pending: stageList.filter((stage) => stage.status === 'pending').length,
+          active: stageList.filter((stage) => stage.status === 'active').length,
+          done: stageList.filter((stage) => stage.status === 'done').length,
+        })
+      const stageCard = role !== 'manager' ? null : h('div', { style: S.card },
+        showStage
+          ? cardHeadView(t('stageTitle'), h('div', { style: S.row },
+            h('span', { style: S.muted }, t('stageIntro')),
+            h('button', { type: 'button', style: S.secondary, onClick: () => setShowStage(false) }, t('summaryCollapse'))))
+          : cardHeadView(t('stageTitle')),
+        showStage
+          ? stageBody
+          : h('div', { style: S.row },
+            h('span', { style: S.muted }, stageSummaryText),
+            h('button', { type: 'button', style: S.secondary, onClick: () => setShowStage(true) }, t('summaryExpand'))),
+      )
 
       const queueItems = queue !== null && typeof queue === 'object' && Array.isArray(queue.items) ? queue.items : []
+      /** One null check for queue.active, used by both the start gate and the reset visibility. */
+      const queueActive = queue !== null && queue.active !== null && queue.active !== undefined
       const queueCard = role === 'manager'
         ? null
         : h('div', { style: S.card },
-          h('div', { style: S.cardHead },
-            h('h3', { style: S.cardTitle }, t('queueTitle')),
-            h('span', { style: S.badge }, queue !== null && queue.auto === false ? t('queuePaused') : t('queueAuto')),
-          ),
-          h('p', { style: S.intro }, t('queueIntro')),
+          cardHeadView(t('queueTitle'), h('span', { style: S.badge }, queue !== null && queue.auto === false ? t('queuePaused') : t('queueAuto'))),
+          h('p', { style: S.introText }, t('queueIntro')),
           queue !== null && typeof queue.lastError === 'string' && queue.lastError !== ''
-            ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-error-primary)' } }, t('queueLastError') + '：' + queue.lastError)
+            ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-error-primary)' } }, t('lastErrorLine', { detail: queue.lastError }))
+            : null,
+          queueSkipped
+            ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-warn-primary)' } }, t('queueRefreshSkipped'))
             : null,
           h('label', { style: S.label }, t('queueAddTitle'),
             h('input', {
@@ -1346,7 +1640,7 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               style: S.secondary,
-              disabled: queueBusy || queue === null || queue.active !== null || !queueItems.some((item) => item.status === 'pending'),
+              disabled: queueBusy || queue === null || queueActive || !queueItems.some((item) => item.status === 'pending'),
               onClick: () => void queueAction('start'),
             }, t('queueStart')),
             h('button', {
@@ -1361,7 +1655,7 @@ window.__ModuleLoader__.load({
               disabled: queueBusy || queue === null || !queueItems.some((item) => item.status === 'pending'),
               onClick: () => void queueAction('clear'),
             }, t('queueClear')),
-            queue !== null && ((queue.active !== null && queue.active !== undefined) || (typeof queue.lastError === 'string' && queue.lastError !== ''))
+            queueActive || (queue !== null && typeof queue.lastError === 'string' && queue.lastError !== '')
               ? h('button', {
                 type: 'button',
                 style: S.secondary,
@@ -1371,11 +1665,11 @@ window.__ModuleLoader__.load({
               : null,
           ),
           queueError !== null
-            ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-error-primary)' } }, t('queueLoadFailed') + '：' + queueError)
+            ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-error-primary)' } }, t('queueLoadFailedLine', { detail: queueError }))
             : queue === null
-              ? h('p', { style: S.intro }, t('loading'))
+              ? h('p', { style: S.emptyHint }, t('loading'))
               : queueItems.length === 0
-                ? h('p', { style: S.intro }, t('queueEmpty'))
+                ? h('p', { style: S.emptyHint }, t('queueEmpty'))
                 : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                   queueItems.map((item, index) => h('div', { key: item.id, style: S.worker },
                   h('div', { style: S.workerMain },
@@ -1411,24 +1705,19 @@ window.__ModuleLoader__.load({
       }
 
       const boardCard = h('div', { style: S.card },
-        h('div', { style: S.cardHead },
-          h('div', { style: S.row },
-            h('h3', { style: S.cardTitle }, t('boardTitle')),
-            h('span', { style: S.muted }, t('boardSummary', {
-              active: board === null ? 0 : board.activeCount ?? activeLinks.length,
-              total: board === null ? 0 : board.totalCount ?? links.length,
-            })),
-          ),
+        cardHeadView(
+          t('boardTitle'),
           h('button', { type: 'button', style: S.secondary, onClick: () => setShowBoard(false) }, t('summaryCollapse')),
+          [boardCountsView, boardFreshness],
         ),
         board === null
-          ? h('p', { style: S.intro }, busy ? t('loading') : t('noTasks'))
+          ? h('p', { style: S.emptyHint }, busy ? t('loading') : t('noTasks'))
           : links.length === 0
-            ? h('p', { style: S.intro }, t('noTasks'))
+            ? h('p', { style: S.emptyHint }, t('noTasks'))
             : groups.map((group) => h('div', { key: group.key, style: { display: 'flex', flexDirection: 'column', gap: 8 } },
               h('div', { style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } },
                 h('span', { style: { fontSize: 13, fontWeight: 600 } }, group.project || t('projectUnnamed')),
-                h('span', { style: S.muted }, `${t('managerTitle')}：${group.managerTitle}`),
+                h('span', { style: S.muted }, t('boardGroupManagerLine', { manager: group.managerTitle })),
               ),
               group.links.map(taskRow),
             )),
@@ -1441,12 +1730,9 @@ window.__ModuleLoader__.load({
             h('div', { style: S.workerName }, link.workerTitle || link.worker),
             h('div', { style: S.mono }, link.worker),
             h('div', { style: S.muted }, `${roundText(link)}${reminderText(link)} · ${modeText(link)}${link.remote ? ` · ${t('remoteLabel')}` : ''}`),
-            link.pending === null || link.pending === undefined
-              ? null
-              : h('p', { style: S.taskText }, link.pending.task),
-            link.lastReport === null || link.lastReport === undefined
-              ? null
-              : h('div', { style: S.muted }, `${t('lastReport')}：${statusText(link.lastReport.status)}${link.lastReport.summary ? ` · ${link.lastReport.summary}` : ''}`),
+            pendingRow(link.pending),
+            reportRow(link.lastReport),
+            deliveryLine(link),
           ),
           h('div', { style: S.row },
             stateBadge(state),
@@ -1456,7 +1742,7 @@ window.__ModuleLoader__.load({
       }
 
       const linkForm = h('div', { style: S.card },
-        h('h3', { style: S.cardTitle }, t('linkTitle')),
+        cardHeadView(t('linkTitle')),
         h('label', { style: S.label }, t('peer'),
           h('select', {
             style: S.input,
@@ -1485,7 +1771,7 @@ window.__ModuleLoader__.load({
 
       let currentCard
       if (sessions.length === 0) {
-        currentCard = h('div', { style: S.card }, h('p', { style: S.intro }, t('noSessions')))
+        currentCard = h('div', { style: S.card }, h('p', { style: S.emptyHint }, t('noSessions')))
       } else if (role === 'manager') {
         currentCard = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 18 } },
           h('div', { style: S.card },
@@ -1494,7 +1780,7 @@ window.__ModuleLoader__.load({
               h('span', { style: S.muted }, `${t('managing')} ${managed.length} ${t('workerCount')}`),
             ),
             h('div', { style: S.row },
-              h('span', { style: S.muted }, `${t('projectLabel')}：${managerProject || t('projectUnnamed')}`),
+              h('span', { style: S.muted }, t('projectLine', { project: managerProject || t('projectUnnamed') })),
             ),
             h('div', { style: S.row },
               h('input', {
@@ -1506,7 +1792,7 @@ window.__ModuleLoader__.load({
               }),
               h('button', { type: 'button', style: S.secondary, disabled: busy || projectDraft.trim() === '', onClick: saveProject }, t('projectSave')),
             ),
-            managed.length === 0 ? h('p', { style: S.intro }, t('noWorkers')) : managed.map(workerRow),
+            managed.length === 0 ? h('p', { style: S.emptyHint }, t('noWorkers')) : managed.map(workerRow),
           ),
           linkForm,
         )
@@ -1522,10 +1808,9 @@ window.__ModuleLoader__.load({
             h('div', { style: S.mono }, mine.manager),
           ),
           h('div', { style: S.muted }, roundText(mine)),
-          pending === null || pending === undefined ? null : h('p', { style: S.taskText }, pending.task),
-          mine.lastReport === null || mine.lastReport === undefined
-            ? null
-            : h('div', { style: S.muted }, `${t('lastReport')}：${statusText(mine.lastReport.status)}${mine.lastReport.summary ? ` · ${mine.lastReport.summary}` : ''}`),
+          pendingRow(pending),
+          reportRow(mine.lastReport),
+          deliveryLine(mine),
           h('p', { style: S.hint }, t('workerHint')),
           h('div', { style: S.row },
             h('button', { type: 'button', style: S.danger, disabled: busy, onClick: leaveCollaboration }, t('leave')),
@@ -1536,23 +1821,23 @@ window.__ModuleLoader__.load({
       }
 
       const workTitle = sessions.find((row) => row.id === workId)?.title
+      /** Collapsed relay card shows the saved mode plus its live health in one line. */
+      const relaySummaryText = relayState === null
+        ? t('loading')
+        : typeof relayState.mode !== 'string'
+          ? t('relayUnknown')
+          : relayState.mode === 'off'
+            ? t('relaySummaryOff')
+            : t('relaySummaryLine', { mode: relayModeText(relayState.mode), health: relayHealthLabel })
       const relaySummary = h('div', { style: S.card },
-        h('div', { style: S.cardHead },
-          h('h3', { style: S.cardTitle }, t('relayTitle')),
-          h('span', { style: S.badge }, relayState === null ? t('loading') : relayModeText(relayState.mode)),
-        ),
+        cardHeadView(t('relayTitle')),
         h('div', { style: S.row },
-          h('span', { style: S.muted }, t('summaryRelayHint')),
+          h('span', { style: S.muted }, relaySummaryText),
           h('button', { type: 'button', style: S.secondary, onClick: () => setShowRelay(true) }, t('summaryExpand')),
         ),
       )
-      const totalCount = board !== null && typeof board.totalCount === 'number' ? board.totalCount : 0
-      const activeCount = board !== null && typeof board.activeCount === 'number' ? board.activeCount : 0
       const boardSummary = h('div', { style: S.card },
-        h('div', { style: S.cardHead },
-          h('h3', { style: S.cardTitle }, t('boardTitle')),
-          h('span', { style: S.muted }, t('boardSummary', { active: activeCount, total: totalCount })),
-        ),
+        cardHeadView(t('boardTitle'), undefined, [boardCountsView, boardFreshness]),
         h('div', { style: S.row },
           h('button', { type: 'button', style: S.secondary, onClick: () => setShowBoard(true) }, t('summaryExpand')),
         ),
@@ -1561,7 +1846,7 @@ window.__ModuleLoader__.load({
         header,
         feedback,
         quickGuide,
-        h('h3', { style: S.cardTitle }, workTitle === undefined ? t('currentTitle') : `${t('currentTitle')} · ${workTitle}`),
+        sectionTitleView(workTitle === undefined ? t('currentTitle') : `${t('currentTitle')} · ${workTitle}`),
         currentCard,
         showRelay ? relayCard : relaySummary,
         stageCard,
@@ -1607,7 +1892,7 @@ window.__ModuleLoader__.load({
           closeMenu()
           const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
           if (sessionId === '') return
-          const answer = typeof window.prompt === 'function' ? window.prompt(boundT('menuWorkerName'), '员工') : null
+          const answer = typeof window.prompt === 'function' ? window.prompt(boundT('menuWorkerName'), boundT('menuWorkerDefault')) : null
           if (answer === null) return
           const name = typeof answer === 'string' ? answer.trim() : ''
           setBusy(true)
