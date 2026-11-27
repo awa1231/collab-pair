@@ -23,6 +23,14 @@
 - 跨设备卡片补充中继可观测性与风险提示：hub 内存 15 分钟上限、ntfy 非端到端加密、长报告可能丢、`127.0.0.1` 只对本机有效（B4）。
 - `collab_stage action=list` 的 stage 视图补 `summary`（未完成阶段为 `""`，不再让界面渲染缺失字段）；看板的 stage 记录也保持 summary 为字符串。
 
+### 中继资源与状态机
+
+- hub 资源上限与限流：每房间 4 MB（超限丢最旧并只 warn 一次）、空房间与 waiter 清理、按来源 IP 的令牌桶约 120 请求/分钟（超限 **429**；`/v1/health` 不计入且不再暴露房间数）；413 改为 Content-Length 预检。
+- 状态机门控收敛：`collab_done` 只在存在 active link 时出现（不再出现「一点就报错」的入口）；`collab_link` 在 `role=worker` 且带 task 时显式报错，不再静默丢弃输入；永久员工结束后不再阻止新建员工（可升格）。
+- 死符号清理：删除 `remoteState`、`remoteDomain`、`isManager`/`isWorker`；`STOPPED` 保留用于历史记录兼容并在注释中说明用途。
+- 配置键统一：`relayMode` 为规范键，`/collab relay` 同时接受 `mode` 兼容别名，读回同时给出两个字段。
+- 持久记录加上限与 TTL：link outbox 20、remote outbox 20、remote inbound 20、manager digest 50，统一 7 天过期，启动扫描时顺带清理。
+
 ### 工程
 
 - 测试底座：`test/hub.test.mjs`（鉴权/房间/顺序/413/TTL/重启实例）、`test/sync.test.mjs`（幂等/缺文件/id 重写/--check 脏净；干净单树 checkout 自动 skip）、`test/plugin.test.mjs`（假 ctx 装配与 storage 回退）、`test/version.test.mjs`（不一致数据非零退出、单树自动布局）、`test/client-contract.test.mjs`（4 条界面契约：看板/relay/delivery/stage view）；`test/index.mjs` 已全部引入，全量 32 用例。
