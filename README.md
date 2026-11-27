@@ -104,6 +104,17 @@ DSH is local-first: the signed-in account identifies devices but does not relay 
 | `http-error` | the discovered hub returned an error (token/room mismatch, blocked port) |
 | `no-transport` | no usable transport: LAN did not answer and ntfy is unavailable/disabled |
 
+### ntfy stability and limits
+
+- **Polling rhythm:** with no messages the ntfy poll waits about **2.5 s** before the next pull; when a poll returns messages it pulls the next batch immediately. Presence heartbeats are sent every **30 s**.
+- **Free-tier risks:** ntfy.sh is a public server, messages are **not encrypted**, and the free tier has quotas/rate limits. A **429** (and other HTTP failures) increases `consecutiveFailures` and is shown in the UI's relay status.
+- **Self-test:** the live tests are skipped by default. Run the ordinary suite (the two ntfy tests show as skipped), or opt in explicitly:
+  ```bash
+  node --test --test-force-exit test/
+  RUN_NTFY=1 node --test test/ntfy-optional.test.mjs
+  ```
+- **Delivery semantics:** cross-network delivery is **at-least-once** only; ntfy mode does **not** guarantee ordering or timeliness.
+
 ### Manual hub (advanced)
 
 Run the hub on one machine or a small VPS. The token is now **mandatory and explicit**: pass a random secret of at least 8 characters (or set `COLLAB_HUB_TOKEN`); missing, empty, `"true"` or a shorter token prints usage and exits non-zero. The hub listens on `127.0.0.1` by default, prints only the **SHA-256 fingerprint** of the token (never the token itself), and logs its `instance` / `protocol: 2` at startup.
@@ -427,6 +438,17 @@ DSH 是本地优先的：登录账号只用来识别设备，并不会在设备�
 | `timeout` | UDP 发现或 HTTP 握手超时 |
 | `http-error` | 发现的 hub 返回错误（token/room 不匹配、端口被拦等） |
 | `no-transport` | 没有可用传输：局域网无应答且 ntfy 不可用/被关闭 |
+
+### ntfy 稳定性与限制
+
+- **轮询节奏**：没有消息时约 **2.5 秒**拉一次；一次拉取有消息就立即继续拉。presence 心跳每 **30 秒**发一次。
+- **免费档风险**：ntfy.sh 是公共服务器，消息**不加密**，免费档有配额/限流。出现 **429** 等 HTTP 失败时 `consecutiveFailures` 会增加，界面中继状态会显示连续失败。
+- **如何自测**：网络用例默认跳过。普通全量会看到两条 ntfy 用例 skipped；要真连公网时显式打开：
+  ```bash
+  node --test --test-force-exit test/
+  RUN_NTFY=1 node --test test/ntfy-optional.test.mjs
+  ```
+- **投递语义**：跨网络只保证 **at-least-once**；ntfy 模式**不保证送达顺序与时效**。
 
 ### 手动 hub（高级）
 

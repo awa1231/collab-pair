@@ -57,7 +57,7 @@ const RELAY_CONNECTED_WINDOW_MS = 60000
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.8.0'
+const ENGINE = 'collab-pair/1.8.2'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },

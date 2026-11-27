@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.8.0
+## 1.8.2
 
-> 2026-11-27 发布。重点：跨设备从「填 URL/room/token」压成一个配对码（局域网自动发现 + ntfy 兜底）、配对后对方员工自动可见、阶段支持通过/打回与失败重试、设置页默认收敛为 3 个控件的简洁视图。回滚点：v1.7.0 tag 与 `dist/releases/dsh-collab-pair-1.7.0.tgz`。
+> 2026-11-27 发布。功能与 1.8.0/1.8.1 相同（前两个版本因 npm 暂存发布未上线，改以 1.8.2 发布）。内容：配对码跨设备（局域网自动发现 + ntfy 兜底）、配对后员工自动可见、阶段通过/打回与失败重试、设置页默认 3 控件简洁视图。回滚点：v1.7.0 tag 与 `dist/releases/dsh-collab-pair-1.7.0.tgz`。
 
 ### 配对与连接
 
@@ -20,6 +20,7 @@
 ### 工程
 
 - 新增 `test/pair.test.mjs`（编解码/派生稳定性/命令契约/workers/transport 契约）与 `test/pair-integration.test.mjs`（真 hub + 两个 fake ctx 的 join/dispatch/report，CI 无 UDP 时优雅 skip）；新增 stage 契约/失败重试测试。
+- 新增默认跳过的 ntfy 链路测试（`RUN_NTFY=1` 手动跑）：双端 presence 与 >2400 字符分片重组。
 - README 新增中英「配对码 / Pairing code」章节；手动 hub 配置标注为高级路径。
 
 ## 1.7.0
