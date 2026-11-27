@@ -16,8 +16,11 @@
  *
  * @module @local/collab-pair
  */
-import { createHash, randomUUID } from 'node:crypto'
-import { hostname } from 'node:os'
+import { spawn } from 'node:child_process'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createSocket } from 'node:dgram'
+import { hostname, networkInterfaces } from 'node:os'
+import { fileURLToPath } from 'node:url'
 
 export const inject = ['tools', 'systemPrompt', 'agents', 'sessions', 'commands']
 
@@ -59,6 +62,18 @@ const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
 }
+// Pairing: 11 random Crockford-base32 symbols (55 bits) + one checksum symbol.
+const PAIR_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+const PAIR_CODE_LENGTH = 12
+const PAIR_GROUP_SIZE = 4
+const PAIR_UDP_PORT = 41234
+const PAIR_MAGIC = 'collab-pair'
+const PAIR_VERSION = 1
+const PAIR_DISCOVER_TIMEOUT_MS = 5000
+const PAIR_HUB_START_TIMEOUT_MS = 12000
+const PAIR_RATE_MAX = 5
+const PAIR_RATE_WINDOW_MS = 10000
+const PAIR_HUB_SCRIPT = fileURLToPath(new URL('./hub.js', import.meta.url))
 
 /** A recoverable failure whose message is meant for the model. */
 class CollabError extends Error {}
@@ -91,6 +106,7 @@ function resolveConfig(raw) {
     hubRoom: typeof value.hubRoom === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value.hubRoom) ? value.hubRoom : 'default',
     hubToken: typeof value.hubToken === 'string' ? value.hubToken.trim() : '',
     deviceName: deviceText(value.deviceName),
+    pairUdpPort: clampInt(value.pairUdpPort, 1, 65535, PAIR_UDP_PORT),
     relayMode: value.relayMode === 'off' || value.relayMode === 'hub' || value.relayMode === 'ntfy'
       ? value.relayMode
       : (normalizeHubUrl(value.hubUrl) !== '' && typeof value.hubToken === 'string' && value.hubToken.trim() !== '' ? 'hub' : 'off'),
@@ -160,6 +176,278 @@ function clampInt(candidate, min, max, fallback) {
   if (integer < min) return min
   if (integer > max) return max
   return integer
+}
+
+// GF(32) with x^5 + x^2 + 1 as the reduction polynomial. Addition is XOR, so
+// the weighted checksum below is a bijection for any single symbol change and
+// for swapping any two adjacent symbols (alpha^i + alpha^(i+1) is non-zero).
+function gf32Multiply(left, right) {
+  let a = left & 31
+  let b = right & 31
+  let result = 0
+  while (b > 0) {
+    if (b & 1) result ^= a
+    b >>= 1
+    a <<= 1
+    if (a & 0x20) a ^= 0x25
+  }
+  return result & 31
+}
+
+const PAIR_WEIGHTS = (() => {
+  const weights = []
+  let current = 1
+  for (let index = 0; index < PAIR_CODE_LENGTH - 1; index += 1) {
+    weights.push(current)
+    current = gf32Multiply(current, 2)
+  }
+  return weights
+})()
+
+function pairChecksumFor(values) {
+  let checksum = 0
+  for (let index = 0; index < values.length; index += 1) checksum ^= gf32Multiply(PAIR_WEIGHTS[index], values[index])
+  return checksum & 31
+}
+
+function formatPairCode(id) {
+  return `${id.slice(0, PAIR_GROUP_SIZE)}-${id.slice(PAIR_GROUP_SIZE, PAIR_GROUP_SIZE * 2)}-${id.slice(PAIR_GROUP_SIZE * 2)}`
+}
+
+/** Upper-case and fold the Crockford lookalikes; hyphens/spaces are display-only. */
+function normalizePairText(text) {
+  if (typeof text !== 'string') throw new Error('配对码必须是字符串。')
+  const compact = text.trim().toUpperCase().replace(/[\s-]+/g, '')
+  return compact.replace(/O/g, '0').replace(/[IL]/g, '1').replace(/U/g, 'V')
+}
+
+/**
+ * Decode one pair code (formatted or typed loosely).
+ * @returns {{id: string, code: string}} canonical 12-char id and grouped display code.
+ */
+export function decodePairCode(text) {
+  const compact = normalizePairText(text)
+  if (compact.length !== PAIR_CODE_LENGTH) {
+    throw new Error(`配对码长度应为 ${PAIR_CODE_LENGTH} 位（当前 ${compact.length} 位）。`)
+  }
+  const values = []
+  for (let index = 0; index < compact.length; index += 1) {
+    const value = PAIR_ALPHABET.indexOf(compact[index])
+    if (value < 0) throw new Error(`配对码包含非法字符 "${compact[index]}"（第 ${index + 1} 位）。`)
+    values.push(value)
+  }
+  const expected = pairChecksumFor(values.slice(0, PAIR_CODE_LENGTH - 1))
+  if (values[PAIR_CODE_LENGTH - 1] !== expected) {
+    throw new Error('配对码校验失败：最后一位校验位不匹配，请检查是否输错或换位。')
+  }
+  return { id: compact, code: formatPairCode(compact) }
+}
+
+/** Generate one pair code: 11 crypto-random Crockford symbols + checksum. */
+export function encodePairCode() {
+  const bytes = randomBytes(PAIR_CODE_LENGTH - 1)
+  const values = []
+  for (const byte of bytes) values.push(byte & 31) // 256 / 32 = 8, so no modulo bias
+  const checksum = pairChecksumFor(values)
+  const id = values.map((value) => PAIR_ALPHABET[value]).join('') + PAIR_ALPHABET[checksum]
+  return { id, code: formatPairCode(id) }
+}
+
+/** Derive the relay room/token from a pair code. Both sides derive independently. */
+export function derivePairConfig(value) {
+  const decoded = decodePairCode(value)
+  const room = createHash('sha256').update(`${decoded.id}:room`).digest('hex').slice(0, 16)
+  const token = createHash('sha256').update(`${decoded.id}:token`).digest('hex').slice(0, 32)
+  return { id: decoded.id, code: decoded.code, room, token }
+}
+
+/** First non-internal IPv4 address, falling back to loopback. */
+function localIPv4() {
+  try {
+    for (const entries of Object.values(networkInterfaces())) {
+      for (const entry of entries ?? []) {
+        if (entry.family === 'IPv4' && entry.internal !== true && typeof entry.address === 'string') return entry.address
+      }
+    }
+  } catch {
+    // fall through
+  }
+  return '127.0.0.1'
+}
+
+function pairUdpPortOf(options) {
+  const value = options?.udpPort
+  if (Number.isSafeInteger(value) && value >= 0 && value <= 65535) return value
+  return PAIR_UDP_PORT
+}
+
+/**
+ * Start the LAN discovery responder for one pair code.
+ * The id is checked before any reply; replies are rate-limited per source IP.
+ * @returns {Promise<{socket: import('node:dgram').Socket, id: string, udpPort: number, close: () => Promise<void>}>}
+ */
+export async function startPairResponder(code, options = {}) {
+  const decoded = decodePairCode(code)
+  const udpPort = pairUdpPortOf(options)
+  const httpPort = Number.isSafeInteger(options.httpPort) && options.httpPort > 0 ? options.httpPort : 0
+  const instance = typeof options.instance === 'string' ? options.instance : ''
+  const deviceName = typeof options.deviceName === 'string' ? options.deviceName : ''
+  const ip = typeof options.ip === 'string' && options.ip !== '' ? options.ip : localIPv4()
+  const socket = createSocket({ type: 'udp4', reuseAddr: true })
+  const rates = new Map()
+  let closed = false
+
+  socket.on('message', (buffer, rinfo) => {
+    let message
+    try {
+      message = JSON.parse(buffer.toString('utf8'))
+    } catch {
+      return
+    }
+    if (message === null || typeof message !== 'object') return
+    if (message.magic !== PAIR_MAGIC || message.v !== PAIR_VERSION) return
+    if (message.type !== 'query' || message.id !== decoded.id) return // id first: no oracle for other codes
+    const now = Date.now()
+    let bucket = rates.get(rinfo.address)
+    if (bucket === undefined || now - bucket.startedAt >= PAIR_RATE_WINDOW_MS) {
+      bucket = { startedAt: now, count: 0 }
+      rates.set(rinfo.address, bucket)
+    }
+    if (bucket.count >= PAIR_RATE_MAX) return
+    bucket.count += 1
+    const offer = Buffer.from(JSON.stringify({
+      magic: PAIR_MAGIC,
+      v: PAIR_VERSION,
+      id: decoded.id,
+      type: 'offer',
+      httpPort,
+      ip,
+      instance,
+      deviceName,
+    }))
+    socket.send(offer, rinfo.port, rinfo.address, () => {})
+  })
+
+  await new Promise((resolve, reject) => {
+    const onError = (error) => {
+      socket.removeListener('listening', onListening)
+      try { socket.close() } catch { /* already closed */ }
+      reject(error)
+    }
+    const onListening = () => {
+      socket.removeListener('error', onError)
+      socket.setBroadcast(true)
+      resolve()
+    }
+    socket.once('error', onError)
+    socket.once('listening', onListening)
+    socket.bind(udpPort, '0.0.0.0')
+  })
+  socket.on('error', () => {}) // a late send error must not crash the plugin
+
+  return {
+    socket,
+    id: decoded.id,
+    udpPort,
+    async close() {
+      if (closed) return
+      closed = true
+      await new Promise((resolve) => socket.close(() => resolve()))
+    },
+  }
+}
+
+/**
+ * Broadcast a query for one pair code and wait for a matching LAN offer.
+ * @returns {Promise<{ok: true, peer: {address: string, port: number, instance: string, deviceName: string}} | {ok: false, reason: 'bad-code'|'timeout', error?: string}>}
+ */
+export async function discoverPeer(code, options = {}) {
+  let decoded
+  try {
+    decoded = decodePairCode(code)
+  } catch (error) {
+    return { ok: false, reason: 'bad-code', error: error instanceof Error ? error.message : String(error) }
+  }
+  const udpPort = pairUdpPortOf(options)
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs >= 100
+    ? Math.min(options.timeoutMs, 30000)
+    : PAIR_DISCOVER_TIMEOUT_MS
+  const socket = createSocket({ type: 'udp4', reuseAddr: true })
+  const query = Buffer.from(JSON.stringify({
+    magic: PAIR_MAGIC,
+    v: PAIR_VERSION,
+    id: decoded.id,
+    type: 'query',
+    httpPort: 0,
+    ip: localIPv4(),
+    instance: '',
+    deviceName: '',
+  }))
+  let settled = false
+  let secondTimer
+  let deadlineTimer
+  let resolvePromise
+
+  const finish = (result) => {
+    if (settled) return
+    settled = true
+    clearTimeout(secondTimer)
+    clearTimeout(deadlineTimer)
+    try {
+      socket.close()
+    } catch {
+      // already closed
+    }
+    resolvePromise(result)
+  }
+
+  const result = await new Promise((resolve) => {
+    resolvePromise = resolve
+    socket.on('message', (buffer, rinfo) => {
+      let message
+      try {
+        message = JSON.parse(buffer.toString('utf8'))
+      } catch {
+        return
+      }
+      if (message === null || typeof message !== 'object') return
+      if (message.magic !== PAIR_MAGIC || message.v !== PAIR_VERSION) return
+      if (message.type !== 'offer' || message.id !== decoded.id) return
+      if (!Number.isSafeInteger(message.httpPort) || message.httpPort < 1 || message.httpPort > 65535) return
+      const address = typeof message.ip === 'string' && message.ip !== '' ? message.ip : rinfo.address
+      finish({
+        ok: true,
+        peer: {
+          address,
+          port: message.httpPort,
+          instance: typeof message.instance === 'string' ? message.instance : '',
+          deviceName: typeof message.deviceName === 'string' ? message.deviceName : '',
+        },
+      })
+    })
+    socket.on('error', () => finish({ ok: false, reason: 'timeout' }))
+    socket.bind(0, '0.0.0.0', () => {
+      if (settled) return
+      try {
+        socket.setBroadcast(true)
+      } catch {
+        // loopback below still works
+      }
+      const send = () => {
+        for (const address of ['255.255.255.255', '127.0.0.1']) {
+          try {
+            socket.send(query, udpPort, address, () => {})
+          } catch {
+            // one route failing must not stop the other
+          }
+        }
+      }
+      send()
+      secondTimer = setTimeout(send, Math.floor(timeoutMs / 2))
+      deadlineTimer = setTimeout(() => finish({ ok: false, reason: 'timeout' }), timeoutMs)
+    })
+  })
+  return result
 }
 
 /** Truncate text at a stable boundary. */
@@ -586,6 +874,10 @@ export function apply(ctx, rawConfig) {
   let remoteOutboxTimer
   let remoteOutboxRun = null
   let remoteInboundDirty = false
+  let pairState = null
+  let pairHub = null
+  let pairResponder = null
+  let remoteLoopActive = false
   const queues = new Map()
   let remoteCursor = 0
   let remoteInstance = ''
@@ -604,6 +896,7 @@ export function apply(ctx, rawConfig) {
   const domainReady = openStorage()
 
   ctx.effect(() => async () => {
+    await stopPairInfrastructure()
     const domain = await domainReady.catch(() => undefined)
     if (domain !== undefined) {
       try {
@@ -653,6 +946,7 @@ export function apply(ctx, rawConfig) {
   setTimeout(() => { if (alive) void recoverOutbox() }, 6500)
   setTimeout(() => { if (alive) void recoverRemoteOutbox() }, 7000)
   setTimeout(() => { if (alive) void recoverDigestBatches() }, 7500)
+  setTimeout(() => { if (alive) void recoverPairHost() }, 3500)
   setTimeout(() => { if (alive) void remoteLoop() }, 2000)
 
   registerTools()
@@ -853,6 +1147,7 @@ export function apply(ctx, rawConfig) {
           for (const [sessionId, inbound] of normalizeRemoteInbound(value)) remoteInbound.set(sessionId, inbound)
           if (remoteInbound.size !== rawCount) remoteInboundDirty = true
         }
+        if (key === 'pair') pairState = normalizePairState(value)
         if (typeof key === 'string' && key.startsWith('digest:')) {
           const managerId = key.slice('digest:'.length)
           const record = normalizeDigestRecord(value)
@@ -996,6 +1291,51 @@ export function apply(ctx, rawConfig) {
       lastError: typeof value?.lastError === 'string' ? value.lastError : '',
       createdAt: Number.isFinite(value?.createdAt) ? value.createdAt : Date.now(),
       updatedAt: Number.isFinite(value?.updatedAt) ? value.updatedAt : Date.now(),
+    }
+  }
+
+  /** Validate one persisted pairing record (code/id/peer). */
+  function normalizePairState(value) {
+    if (value === null || typeof value !== 'object') return null
+    if (value.role !== 'host' && value.role !== 'guest') return null
+    let decoded
+    try {
+      decoded = decodePairCode(value.code)
+    } catch {
+      return null
+    }
+    if (typeof value.id === 'string' && value.id !== '' && value.id !== decoded.id) return null
+    const peer = value.peer !== null && typeof value.peer === 'object'
+      && typeof value.peer.address === 'string' && value.peer.address !== ''
+      && Number.isSafeInteger(value.peer.port) && value.peer.port > 0 && value.peer.port <= 65535
+      ? {
+        address: value.peer.address,
+        port: value.peer.port,
+        instance: typeof value.peer.instance === 'string' ? value.peer.instance : '',
+        deviceName: typeof value.peer.deviceName === 'string' ? value.peer.deviceName : '',
+      }
+      : null
+    return {
+      role: value.role,
+      id: decoded.id,
+      code: decoded.code,
+      transport: value.transport === 'ntfy' ? 'ntfy' : 'lan',
+      peer,
+      httpPort: Number.isSafeInteger(value.httpPort) && value.httpPort > 0 && value.httpPort <= 65535 ? value.httpPort : null,
+      instance: typeof value.instance === 'string' ? value.instance : '',
+      createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
+    }
+  }
+
+  /** Persist the pairing record; unpair removes the row. */
+  async function persistPairState() {
+    const domain = await remoteReady.catch(() => undefined)
+    if (domain === undefined) return
+    try {
+      if (pairState === null) await domain.table('state').delete('pair')
+      else await domain.table('state').put('pair', { ...pairState, updatedAt: Date.now() })
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: persisting the pairing record failed: ${String(error)}`)
     }
   }
 
@@ -1232,6 +1572,335 @@ export function apply(ctx, rawConfig) {
         await handleRemoteTurnEnd(session, event, inbound)
         break
       }
+    }
+  }
+
+  // ------------------------------------------------------------------ pairing
+
+  /** Whether ntfy can be used as the cross-network fallback. */
+  function pairNtfyAvailable() {
+    return typeof fetch === 'function'
+  }
+
+  /** Spawn hub.js with `--port 0` and parse the actual port from its stdout. */
+  async function startEmbeddedHub(token, preferredPort = 0) {
+    const child = spawn(process.execPath, [
+      PAIR_HUB_SCRIPT,
+      '--port', String(preferredPort),
+      '--token', token,
+      '--host', '0.0.0.0',
+    ], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    let output = ''
+    child.stdout.on('data', (chunk) => { output += chunk.toString() })
+    child.stderr.on('data', (chunk) => { output += chunk.toString() })
+    const port = await new Promise((resolve, reject) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try { child.kill() } catch { /* ignore */ }
+        reject(new Error(`内嵌 hub 启动超时（${PAIR_HUB_START_TIMEOUT_MS}ms）；请检查防火墙或端口占用。`))
+      }, PAIR_HUB_START_TIMEOUT_MS)
+      const cleanup = () => {
+        clearTimeout(timer)
+        child.stdout.removeListener('data', onData)
+        child.removeListener('exit', onExit)
+        child.removeListener('error', onError)
+      }
+      const onData = () => {
+        if (settled) return
+        const match = output.match(/listening on http:\/\/[^\s:]+:(\d+)/)
+        if (match === null) return
+        settled = true
+        cleanup()
+        resolve(Number(match[1]))
+      }
+      const onExit = (code) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new Error(`内嵌 hub 启动失败（退出码 ${code}）：${output.trim() || '无输出'}；请检查端口/防火墙。`))
+      }
+      const onError = (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new Error(`内嵌 hub 无法启动：${error.message}`))
+      }
+      child.on('exit', onExit)
+      child.once('error', onError)
+      child.stdout.on('data', onData)
+    })
+    let instance = ''
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/health`, { signal: AbortSignal.timeout(3000) })
+      const body = await response.json()
+      if (typeof body?.instance === 'string') instance = body.instance
+    } catch {
+      // health is advisory; the hub is still usable
+    }
+    return { child, port, instance }
+  }
+
+  /** Kill the embedded hub if one is running. */
+  async function stopEmbeddedHub() {
+    const hub = pairHub
+    pairHub = null
+    if (hub === null) return
+    const child = hub.child
+    if (child.exitCode !== null) return
+    await new Promise((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch { /* ignore */ }
+        finish()
+      }, 2500)
+      child.once('exit', () => {
+        clearTimeout(timer)
+        finish()
+      })
+      try {
+        child.kill()
+      } catch {
+        clearTimeout(timer)
+        finish()
+      }
+    })
+  }
+
+  /** Stop both the embedded hub and the LAN discovery responder. */
+  async function stopPairInfrastructure() {
+    const responder = pairResponder
+    pairResponder = null
+    if (responder !== null) {
+      try {
+        await responder.close()
+      } catch (error) {
+        ctx.logger.warn(`collab-pair: closing the pair responder failed: ${String(error)}`)
+      }
+    }
+    await stopEmbeddedHub()
+  }
+
+  /** Write pairing output through the same config source as /collab relay set. */
+  async function applyPairRelayConfig({ mode, hubUrl, room, token }) {
+    const patch = { relayMode: mode, hubUrl, hubRoom: room, hubToken: token, deviceName: cfg.deviceName }
+    Object.assign(cfg, patch)
+    remoteAligned = false
+    remoteInstance = ''
+    remoteProtocol = 0
+    remoteCursor = 0
+    remoteLastError = null
+    remoteConsecutiveFailures = 0
+    const entry = ctx.fiber?.entry
+    const editor = ctx.get('configEditor')
+    if (entry !== undefined && editor !== undefined) {
+      try {
+        await editor.edit(entry, (current) => ({ ...current, ...patch }))
+      } catch (error) {
+        ctx.logger.warn(`collab-pair: saving pair relay settings failed: ${String(error)}`)
+      }
+    }
+    ensureRemoteLoop()
+    return patch
+  }
+
+  /** Generate a pair code, start the LAN hub/responder (or fall back to ntfy). */
+  async function pairCodeAction() {
+    const generated = encodePairCode()
+    const derived = derivePairConfig(generated.code)
+    const createdAt = Date.now()
+    await stopPairInfrastructure()
+    let transport = 'lan'
+    let warning = ''
+    let hub = null
+    let responder = null
+    try {
+      hub = await startEmbeddedHub(derived.token, 0)
+      pairHub = hub
+      responder = await startPairResponder(generated.code, {
+        udpPort: cfg.pairUdpPort,
+        httpPort: hub.port,
+        instance: hub.instance,
+        deviceName: cfg.deviceName,
+        ip: localIPv4(),
+      })
+      pairResponder = responder
+    } catch (error) {
+      warning = `内嵌 hub / 局域网发现启动失败，已回退 ntfy：${error instanceof Error ? error.message : String(error)}`
+      ctx.logger.warn(`collab-pair: ${warning}`)
+      await stopPairInfrastructure()
+      transport = 'ntfy'
+    }
+    pairState = {
+      role: 'host',
+      id: derived.id,
+      code: generated.code,
+      transport,
+      peer: null,
+      httpPort: transport === 'lan' && hub !== null ? hub.port : null,
+      instance: transport === 'lan' && hub !== null ? hub.instance : '',
+      createdAt,
+    }
+    // Persist before touching config: a config edit may reload the plugin.
+    await persistPairState()
+    if (transport === 'lan') {
+      await applyPairRelayConfig({ mode: 'hub', hubUrl: `http://127.0.0.1:${hub.port}`, room: derived.room, token: derived.token })
+    } else {
+      await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
+    }
+    return {
+      ok: true,
+      code: generated.code,
+      address: `${localIPv4()}:${cfg.pairUdpPort}`,
+      httpPort: pairState.httpPort,
+      deviceName: cfg.deviceName,
+      createdAt: new Date(createdAt).toISOString(),
+      ...(transport === 'lan' ? {} : { transport, warning }),
+    }
+  }
+
+  /** Discover the generating peer and adopt its hub, or fall back to ntfy. */
+  async function pairJoinAction(codeText) {
+    let derived
+    try {
+      derived = derivePairConfig(codeText)
+    } catch (error) {
+      return { ok: false, state: 'failed', reason: 'bad-code', detail: error instanceof Error ? error.message : String(error) }
+    }
+    const discovered = await discoverPeer(codeText, {
+      timeoutMs: PAIR_DISCOVER_TIMEOUT_MS,
+      udpPort: cfg.pairUdpPort,
+    })
+    if (discovered.ok) {
+      const hubUrl = `http://${discovered.peer.address}:${discovered.peer.port}`
+      try {
+        const response = await fetch(`${hubUrl}/v1/head?room=${encodeURIComponent(derived.room)}`, {
+          headers: { authorization: `Bearer ${derived.token}` },
+          signal: AbortSignal.timeout(5000),
+        })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      } catch (error) {
+        return {
+          ok: false,
+          state: 'failed',
+          reason: 'http-error',
+          detail: `无法连接配对端 ${hubUrl}：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+      pairState = {
+        role: 'guest',
+        id: derived.id,
+        code: derived.code,
+        transport: 'lan',
+        peer: discovered.peer,
+        httpPort: discovered.peer.port,
+        instance: discovered.peer.instance,
+        createdAt: Date.now(),
+      }
+      await persistPairState()
+      await applyPairRelayConfig({ mode: 'hub', hubUrl, room: derived.room, token: derived.token })
+      return { ok: true, state: 'connected', peer: discovered.peer, room: derived.room, transport: 'lan' }
+    }
+    if (pairNtfyAvailable()) {
+      pairState = {
+        role: 'guest',
+        id: derived.id,
+        code: derived.code,
+        transport: 'ntfy',
+        peer: null,
+        httpPort: null,
+        instance: '',
+        createdAt: Date.now(),
+      }
+      await persistPairState()
+      await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
+      return {
+        ok: true,
+        state: 'connected',
+        peer: null,
+        room: derived.room,
+        transport: 'ntfy',
+        ...(discovered.reason === undefined ? {} : { fallbackReason: discovered.reason }),
+      }
+    }
+    return { ok: false, state: 'failed', reason: discovered.reason === 'bad-code' ? 'bad-code' : 'timeout' }
+  }
+
+  function pairStatusAction() {
+    const transport = pairState !== null
+      ? pairState.transport
+      : (cfg.relayMode === 'off' ? 'off' : (cfg.relayMode === 'hub' ? 'lan' : 'ntfy'))
+    return {
+      ok: true,
+      paired: pairState !== null,
+      ...(pairState !== null && pairState.role === 'host' ? { code: pairState.code } : {}),
+      ...(pairState?.peer === null || pairState?.peer === undefined ? {} : { peer: pairState.peer }),
+      transport,
+      ntfyAvailable: pairNtfyAvailable(),
+    }
+  }
+
+  /** Clear pairing config, stop the hub/responder, and persist the unpaired state. */
+  async function pairUnpairAction() {
+    await stopPairInfrastructure()
+    pairState = null
+    await persistPairState()
+    await applyPairRelayConfig({ mode: 'off', hubUrl: '', room: 'default', token: '' })
+    return { ok: true, state: 'unpaired' }
+  }
+
+  /** After a config reload, bring a persisted host pairing back up on its old port. */
+  async function recoverPairHost() {
+    if (!alive || pairState === null || pairState.role !== 'host' || pairState.transport !== 'lan' || pairHub !== null) return
+    await remoteReady.catch(() => undefined)
+    let derived
+    try {
+      derived = derivePairConfig(pairState.code)
+    } catch {
+      return
+    }
+    if (cfg.relayMode !== 'hub' || cfg.hubToken !== derived.token) return
+    try {
+      let hub
+      if (pairState.httpPort !== null && pairState.httpPort > 0) {
+        try {
+          hub = await startEmbeddedHub(derived.token, pairState.httpPort)
+        } catch {
+          hub = await startEmbeddedHub(derived.token, 0)
+        }
+      } else {
+        hub = await startEmbeddedHub(derived.token, 0)
+      }
+      pairHub = hub
+      try {
+        pairResponder = await startPairResponder(pairState.code, {
+          udpPort: cfg.pairUdpPort,
+          httpPort: hub.port,
+          instance: hub.instance,
+          deviceName: cfg.deviceName,
+          ip: localIPv4(),
+        })
+      } catch (error) {
+        ctx.logger.warn(`collab-pair: pair responder recovery failed: ${String(error)}`)
+      }
+      pairState.httpPort = hub.port
+      pairState.instance = hub.instance
+      await persistPairState()
+      const expectedUrl = `http://127.0.0.1:${hub.port}`
+      if (cfg.hubUrl !== expectedUrl) {
+        await applyPairRelayConfig({ mode: 'hub', hubUrl: expectedUrl, room: derived.room, token: derived.token })
+      }
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: restoring the embedded hub failed: ${String(error)}`)
     }
   }
 
@@ -1733,19 +2402,29 @@ export function apply(ctx, rawConfig) {
 
   /** Poll the configured relay and dispatch incoming envelopes. */
   async function remoteLoop() {
-    if (!relayConfigured()) return
-    ctx.logger.info(`collab-pair: ${cfg.relayMode} relay for ${cfg.deviceName} on room ${cfg.hubRoom}`)
-    while (alive && relayConfigured()) {
-      try {
-        if (cfg.relayMode === 'ntfy') await ntfyPollOnce()
-        else await hubPollOnce()
-      } catch (error) {
-        remoteLastError = String(error instanceof Error ? error.message : error)
-        remoteConsecutiveFailures += 1
-        ctx.logger.warn(`collab-pair: relay poll failed (${remoteConsecutiveFailures} consecutive): ${remoteLastError}`)
-        await new Promise((resolve) => setTimeout(resolve, 5000))
+    if (!relayConfigured() || remoteLoopActive) return
+    remoteLoopActive = true
+    try {
+      ctx.logger.info(`collab-pair: ${cfg.relayMode} relay for ${cfg.deviceName} on room ${cfg.hubRoom}`)
+      while (alive && relayConfigured()) {
+        try {
+          if (cfg.relayMode === 'ntfy') await ntfyPollOnce()
+          else await hubPollOnce()
+        } catch (error) {
+          remoteLastError = String(error instanceof Error ? error.message : error)
+          remoteConsecutiveFailures += 1
+          ctx.logger.warn(`collab-pair: relay poll failed (${remoteConsecutiveFailures} consecutive): ${remoteLastError}`)
+          await new Promise((resolve) => setTimeout(resolve, 5000))
+        }
       }
+    } finally {
+      remoteLoopActive = false
     }
+  }
+
+  /** Start the relay loop after pair/relay settings turn it on mid-run. */
+  function ensureRemoteLoop() {
+    if (alive && !remoteLoopActive && relayConfigured()) void remoteLoop()
   }
 
   /** Route one relay envelope. */
@@ -4073,9 +4752,9 @@ export function apply(ctx, rawConfig) {
     }
     ctx.commands.register({
       name: 'collab',
-      description: '双对话协作：查看全部任务、关联员工、阶段队列、跨设备中继、设置项目名、配置预设与语言、派发任务、收尾或解除。',
+      description: '双对话协作：查看全部任务、配对码、关联员工、阶段队列、跨设备中继、设置项目名、配置预设与语言、派发任务、收尾或解除。',
       input: {
-        hint: 'tasks | status | queue --action add --prompt ... | link --peer <id|new> | create --name <名字> | manage --name <名字> | stage --action add --prompt ... | relay --action set --mode hub|ntfy | remote --action link --device <名> --worker <别名> | project --name <项目名> | dispatch --worker <id> --task ... | done --worker <id> --summary ...',
+        hint: 'tasks | status | pair --action code|rotate|join|status|unpair | queue --action add --prompt ... | link --peer <id|new> | create --name <名字> | manage --name <名字> | stage --action add --prompt ... | relay --action set --mode hub|ntfy | remote --action link --device <名> --worker <别名> | project --name <项目名> | dispatch --worker <id> --task ... | done --worker <id> --summary ...',
       },
       handler: async (invocation) => {
         try {
@@ -4185,6 +4864,22 @@ export function apply(ctx, rawConfig) {
               return { kind: 'error', text: `项目经理已设置，但启动提示投递失败：${deliveryFailure(error)}` }
             }
             return { kind: 'success', text: JSON.stringify({ ok: true, worker, prompted: true }) }
+          }
+          if (action === 'pair') {
+            const sub = typeof args?.action === 'string' ? args.action : 'status'
+            if (sub === 'code' || sub === 'rotate') {
+              return { kind: 'success', text: JSON.stringify(await pairCodeAction()) }
+            }
+            if (sub === 'join') {
+              const code = typeof args?.code === 'string' ? args.code : ''
+              if (code.trim() === '') {
+                return { kind: 'success', text: JSON.stringify({ ok: false, state: 'failed', reason: 'bad-code' }) }
+              }
+              return { kind: 'success', text: JSON.stringify(await pairJoinAction(code)) }
+            }
+            if (sub === 'status') return { kind: 'success', text: JSON.stringify(pairStatusAction()) }
+            if (sub === 'unpair') return { kind: 'success', text: JSON.stringify(await pairUnpairAction()) }
+            return { kind: 'error', text: 'action 必须是 code | rotate | join | status | unpair。' }
           }
           if (action === 'relay') {
             const sub = typeof args?.action === 'string' ? args.action : 'get'

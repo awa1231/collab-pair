@@ -37,8 +37,8 @@ for (let index = 2; index < process.argv.length; index++) {
 
 function usageError(message) {
   console.error(`collab-pair hub: ${message}`)
-  console.error('Usage: node hub.js [--port <1-65535>] [--host <addr>] [--token <secret>]')
-  console.error('  --port    listening port, default 8787 (env PORT)')
+  console.error('Usage: node hub.js [--port <0-65535>] [--host <addr>] [--token <secret>]')
+  console.error('  --port    listening port, default 8787; 0 picks a free port (env PORT)')
   console.error('  --host    bind address, default 127.0.0.1; use 0.0.0.0 to accept LAN connections')
   console.error('  --token   shared secret, at least 8 characters (env COLLAB_HUB_TOKEN)')
   process.exit(1)
@@ -46,8 +46,8 @@ function usageError(message) {
 
 const portValue = args.get('port') ?? process.env.PORT ?? 8787
 const port = Number(portValue)
-if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  usageError(`invalid --port ${JSON.stringify(String(portValue))}: expected an integer 1-65535`)
+if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  usageError(`invalid --port ${JSON.stringify(String(portValue))}: expected an integer 0-65535 (0 = ephemeral)`)
 }
 
 const host = args.get('host') ?? '127.0.0.1'
@@ -316,11 +316,15 @@ const server = createServer(async (request, response) => {
 })
 
 server.listen(port, host, () => {
-  console.log(`collab-pair hub listening on http://${host}:${port} (instance ${instance}, protocol ${PROTOCOL})`)
+  const bound = server.address()
+  const actualPort = bound !== null && typeof bound === 'object' ? bound.port : port
+  // Stable, parseable line for the plugin's embedded-hub spawner (`--port 0`).
+  console.log(`listening on http://${host}:${actualPort}`)
+  console.log(`collab-pair hub listening on http://${host}:${actualPort} (instance ${instance}, protocol ${PROTOCOL})`)
   if (args.get('host') === '0.0.0.0') {
     const lan = Object.values(networkInterfaces()).flat()
       .filter((entry) => entry !== undefined && entry.family === 'IPv4' && entry.internal !== true)
-      .map((entry) => `http://${entry.address}:${port}`)
+      .map((entry) => `http://${entry.address}:${actualPort}`)
     if (lan.length > 0) console.log(`LAN addresses: ${lan.join('  ')}`)
   } else {
     console.log('bound to a local address: only this machine can connect; use --host 0.0.0.0 for a LAN address, or an HTTPS tunnel for other devices')

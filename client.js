@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/collab-pair',
+  id: 'dsh-collab-pair',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -10,6 +10,38 @@ window.__ModuleLoader__.load({
 
     /** From this many consecutive relay failures on, the relay is shown as reconnecting. */
     const RELAY_FAILURE_THRESHOLD = 3
+
+    /** Crockford base32: no I, L, O or U, so look-alikes fold onto one character. */
+    const PAIR_CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+    const PAIR_CODE_LENGTH = 12
+    const PAIR_POLL_MS = 3000
+    const PAIR_POLL_LIMIT = 20
+
+    /**
+     * Uppercase, drop separators, fold the Crockford look-alikes (O to 0, I/L to 1, U to V),
+     * then keep only alphabet characters. Idempotent: safe on typed or pasted text.
+     */
+    function normalizePairCode(value) {
+      if (typeof value !== 'string') return ''
+      return value
+        .toUpperCase()
+        .replace(/[^0-9A-Z]/g, '')
+        .replace(/O/g, '0')
+        .replace(/[IL]/g, '1')
+        .replace(/U/g, 'V')
+        .split('')
+        .filter((char) => PAIR_CODE_ALPHABET.includes(char))
+        .join('')
+        .slice(0, PAIR_CODE_LENGTH)
+    }
+
+    /** Render a code as XXXX-XXXX-XXXX (accepts raw or already-normalized input). */
+    function formatPairCode(value) {
+      const code = normalizePairCode(value)
+      const groups = []
+      for (let index = 0; index < code.length; index += 4) groups.push(code.slice(index, index + 4))
+      return groups.join('-')
+    }
 
     const MESSAGES = {
       zh: {
@@ -131,8 +163,64 @@ window.__ModuleLoader__.load({
         relayNtfy: '免费公共中继 ntfy.sh',
         relayOffHint: '关闭后不再轮询中继，令牌会保留，切回时无需重填。',
         relayOffNoData: '未启用中继，无轮询数据',
-        relaySummaryOff: '中继：关闭（未配置）',
-        relaySummaryLine: '中继：{mode} · {health}',
+        pairTitle: '跨设备配对',
+        pairSummaryIdle: '未配对',
+        pairSummaryWaiting: '未配对 · 已生成配对码',
+        pairSummaryPaired: '已配对：{device} · {transport}',
+        pairConnected: '已配对',
+        pairTransportLan: '局域网直连',
+        pairTransportNtfy: '公共中继',
+        pairTransportOff: '未连接',
+        pairGenerate: '生成配对码',
+        pairGenerating: '正在生成…',
+        pairCodeLabel: '配对码',
+        pairCodeHint: '同一局域网内输入此码即可连接；跨网络请打开公共中继。',
+        pairAddressLine: '本机地址 {address} · 端口 {port}',
+        pairCopyCode: '复制',
+        pairCopied: '已复制',
+        pairCopyFailed: '复制失败，请手动选中后复制。',
+        pairJoinLabel: '输入配对码',
+        pairJoinPlaceholder: 'XXXX-XXXX-XXXX',
+        pairJoin: '连接',
+        pairJoining: '正在搜索对方设备…',
+        pairJoinTooShort: '配对码是 12 位（XXXX-XXXX-XXXX）。',
+        pairJoinDone: '已配对，对方的员工已全部可见。',
+        pairRegenerate: '重新生成（旧码立即失效）',
+        pairConfirmRotate: '重新生成后旧配对码立即失效，继续？',
+        pairRotated: '已生成新的配对码，旧码已失效。',
+        pairRefresh: '刷新状态',
+        pairWaitingHint: '等待对方输入配对码…',
+        pairUnpair: '解除配对',
+        pairConfirmUnpair: '解除与该设备的配对？',
+        pairUnpaired: '已解除配对。',
+        pairPeerDevice: '对方设备 {device}',
+        pairPeerAddress: '地址 {address}:{port}',
+        pairWorkersTitle: '远端员工',
+        pairWorkersEmpty: '对方还没有注册员工别名。在对方的员工设备上打开设置页，用「本机别名」把对话注册成员工即可。',
+        pairWorkerOnline: '在线',
+        pairWorkerOffline: '离线',
+        pairWorkerUnknown: '状态未知',
+        pairWorkerLinked: '已关联',
+        pairWorkerLink: '关联',
+        pairWorkerUnlink: '解除',
+        pairNtfyToggle: '跨网络时使用公共中继（ntfy）',
+        pairNtfyHint: '公共中继不加密，长报告可能丢失；仅作兜底。',
+        pairNtfyUnavailable: '当前版本不支持公共中继。',
+        pairFailBadCode: '配对码无效，请核对后重试。',
+        pairFailNotFound: '没有找到对方设备：可能不在同一局域网，或对方已重新生成配对码。',
+        pairFailTimeout: '连接超时：检查两台设备是否在同一局域网，或打开公共中继。',
+        pairFailHttp: '连接失败（传输错误），请稍后重试。',
+        pairFailUnknown: '配对失败：{detail}',
+        pairUnavailable: '配对服务不可用（当前宿主版本没有 /collab pair）；仍可使用下面的「高级设置」手动配置中继。',
+        advancedOpen: '高级设置（手动 hub / ntfy）',
+        advancedHide: '收起高级设置',
+        workerBarPending: '我是 {manager} 的员工 · 第 {round} 轮 · 等待本轮回报',
+        workerBarLine: '我是 {manager} 的员工 · 第 {round} 轮 · 上次回报 {ago}',
+        workerBarNoReport: '我是 {manager} 的员工 · 第 {round} 轮 · 还没有回报',
+        workerBarCopyId: '复制会话 id',
+        workerAgoSeconds: '{count} 秒前',
+        workerAgoMinutes: '{count} 分钟前',
+        workerAgoHours: '{count} 小时前',
         relayRiskHub: '中继只把消息留在内存 15 分钟；对方离线超过 15 分钟可能收不到，需重新派发。',
         relayRiskNtfy: '公共免费中继，非端到端加密；长报告会消耗配额，可能丢失。',
         relayHubUrl: 'Hub 地址',
@@ -356,8 +444,64 @@ window.__ModuleLoader__.load({
         relayNtfy: 'Free public relay ntfy.sh',
         relayOffHint: 'Turning it off stops polling and keeps the token for next time.',
         relayOffNoData: 'Relay is off; no poll data',
-        relaySummaryOff: 'Relay: off (not configured)',
-        relaySummaryLine: 'Relay: {mode} · {health}',
+        pairTitle: 'Cross-device pairing',
+        pairSummaryIdle: 'Not paired',
+        pairSummaryWaiting: 'Not paired · code ready',
+        pairSummaryPaired: 'Paired: {device} · {transport}',
+        pairConnected: 'Paired',
+        pairTransportLan: 'LAN direct',
+        pairTransportNtfy: 'Public relay',
+        pairTransportOff: 'Not connected',
+        pairGenerate: 'Generate pairing code',
+        pairGenerating: 'Generating…',
+        pairCodeLabel: 'Pairing code',
+        pairCodeHint: 'Enter this code on the same LAN to connect; turn on the public relay for other networks.',
+        pairAddressLine: 'This device {address} · port {port}',
+        pairCopyCode: 'Copy',
+        pairCopied: 'Copied',
+        pairCopyFailed: 'Copy failed; select the text and copy it manually.',
+        pairJoinLabel: 'Enter pairing code',
+        pairJoinPlaceholder: 'XXXX-XXXX-XXXX',
+        pairJoin: 'Connect',
+        pairJoining: 'Looking for the other device…',
+        pairJoinTooShort: 'A pairing code is 12 characters (XXXX-XXXX-XXXX).',
+        pairJoinDone: 'Paired; the peer workers are now all visible.',
+        pairRegenerate: 'Regenerate (the old code stops working)',
+        pairConfirmRotate: 'Regenerating invalidates the old code immediately. Continue?',
+        pairRotated: 'New pairing code generated; the old one no longer works.',
+        pairRefresh: 'Refresh status',
+        pairWaitingHint: 'Waiting for the other device to enter this code…',
+        pairUnpair: 'Unpair',
+        pairConfirmUnpair: 'Unpair from this device?',
+        pairUnpaired: 'Unpaired.',
+        pairPeerDevice: 'Peer device {device}',
+        pairPeerAddress: 'Address {address}:{port}',
+        pairWorkersTitle: 'Remote workers',
+        pairWorkersEmpty: 'The peer has not registered any worker alias yet. On the peer device, open the settings page and register a conversation as a worker under Local aliases.',
+        pairWorkerOnline: 'online',
+        pairWorkerOffline: 'offline',
+        pairWorkerUnknown: 'unknown',
+        pairWorkerLinked: 'Linked',
+        pairWorkerLink: 'Link',
+        pairWorkerUnlink: 'Unlink',
+        pairNtfyToggle: 'Use the public relay (ntfy) across networks',
+        pairNtfyHint: 'The public relay is not encrypted and long reports may be dropped; fallback only.',
+        pairNtfyUnavailable: 'This build does not support the public relay.',
+        pairFailBadCode: 'That pairing code is invalid; check it and try again.',
+        pairFailNotFound: 'Device not found: it may be on another network, or the peer regenerated its code.',
+        pairFailTimeout: 'Timed out: check both devices are on the same LAN, or turn on the public relay.',
+        pairFailHttp: 'Connection failed (transport error); try again shortly.',
+        pairFailUnknown: 'Pairing failed: {detail}',
+        pairUnavailable: 'Pairing is unavailable in this host build (no /collab pair); use Advanced settings below to configure the relay manually.',
+        advancedOpen: 'Advanced (manual hub / ntfy)',
+        advancedHide: 'Hide advanced settings',
+        workerBarPending: 'Worker under {manager} · round {round} · waiting for this round',
+        workerBarLine: 'Worker under {manager} · round {round} · last report {ago}',
+        workerBarNoReport: 'Worker under {manager} · round {round} · no report yet',
+        workerBarCopyId: 'Copy session id',
+        workerAgoSeconds: '{count}s ago',
+        workerAgoMinutes: '{count}m ago',
+        workerAgoHours: '{count}h ago',
         relayRiskHub: 'The relay keeps messages in memory for 15 minutes only; a peer offline for longer may miss them and the round has to be dispatched again.',
         relayRiskNtfy: 'Public free relay, not end-to-end encrypted; long reports use quota and may be lost.',
         relayHubUrl: 'Hub URL',
@@ -483,6 +627,7 @@ window.__ModuleLoader__.load({
       danger: { padding: '6px 12px', borderRadius: 8, border: '1px solid var(--dsw-alias-state-error-primary)', background: 'transparent', color: 'var(--dsw-alias-state-error-primary)', fontSize: 12, cursor: 'pointer' },
       badge: { display: 'inline-flex', alignItems: 'center', padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600, background: 'var(--dsw-alias-bg-layer-2)', whiteSpace: 'nowrap' },
       mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all' },
+      pairCode: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 22, fontWeight: 600, letterSpacing: 2, padding: '6px 10px', borderRadius: 8, background: 'var(--dsw-alias-bg-base)', border: '1px solid var(--dsw-alias-border-l1)' },
       muted: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 },
       notice: { fontSize: 12, whiteSpace: 'pre-wrap', margin: 0 },
       worker: { display: 'flex', gap: 12, alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 10, background: 'var(--dsw-alias-bg-base)' },
@@ -583,11 +728,24 @@ window.__ModuleLoader__.load({
       const [queueSkipped, setQueueSkipped] = React.useState(false)
       const [boardReadAt, setBoardReadAt] = React.useState(null)
       const [boardStale, setBoardStale] = React.useState(false)
+      const [showAdvanced, setShowAdvanced] = React.useState(false)
+      const [pairState, setPairState] = React.useState('idle')
+      const [pairCode, setPairCode] = React.useState('')
+      const [pairMeta, setPairMeta] = React.useState(null)
+      const [pairJoinDraft, setPairJoinDraft] = React.useState('')
+      const [pairStatus, setPairStatus] = React.useState(null)
+      const [pairBusy, setPairBusy] = React.useState(false)
+      const [pairMessage, setPairMessage] = React.useState(null)
+      const [pairError, setPairError] = React.useState(null)
+      const [pairNtfy, setPairNtfy] = React.useState(false)
+      const [workerStatus, setWorkerStatus] = React.useState(null)
+      const [barCopy, setBarCopy] = React.useState('')
       const commandsRef = React.useRef(commands)
       commandsRef.current = commands
       const workIdRef = React.useRef(workId)
       workIdRef.current = workId
       const queueReadSeq = React.useRef(0)
+      const pairCodeRef = React.useRef('')
 
       React.useEffect(() => {
         if (workId !== undefined) return
@@ -715,12 +873,33 @@ window.__ModuleLoader__.load({
           await readQueue(workId, undefined, { quiet: true })
           const relay = await readRelay(workId).catch(() => null)
           if (relay !== null && relay.mode !== 'off') await loadAliases(workId).catch(() => undefined)
+          await readPairStatus(workId).catch(() => undefined)
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
         } finally {
           setBusy(false)
         }
       }
+
+      React.useEffect(() => {
+        if (workId === undefined) return undefined
+        let cancelled = false
+        const load = async () => {
+          try {
+            const value = await runCommand(commandsRef.current, workId, '/collab pair {"action":"status"}')
+            if (cancelled || workIdRef.current !== workId) return
+            applyPairStatus(value)
+          } catch {
+            if (cancelled || workIdRef.current !== workId) return
+            setPairStatus(null)
+            setPairState('unavailable')
+          }
+        }
+        void load()
+        return () => {
+          cancelled = true
+        }
+      }, [workId])
 
       const changeLanguage = async (code) => {
         if (workId === undefined) return
@@ -1018,6 +1197,255 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // ------------------------------------------------------------------ pairing
+      const errorText = (cause) => (cause instanceof Error ? cause.message : String(cause))
+
+      const copyText = async (text, doneKey) => {
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(String(text))
+            setPairError(null)
+            setPairMessage(t(doneKey))
+            return true
+          }
+        } catch {
+          // fall through to the failure message below
+        }
+        setPairError(t('pairCopyFailed'))
+        return false
+      }
+
+      /** Copy the current session id from the worker status bar, with its own inline feedback. */
+      const copyWorkerId = async () => {
+        if (workId === undefined) return
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(String(workId))
+            setBarCopy('copied')
+            return
+          }
+        } catch {
+          // fall through to the failure note
+        }
+        setBarCopy('failed')
+      }
+
+      /** Map the host's failure reason onto a sentence the person can act on. */
+      const pairFailText = (value) => {
+        const reason = value !== null && typeof value === 'object' && typeof value.reason === 'string' ? value.reason : ''
+        if (reason === 'bad-code') return t('pairFailBadCode')
+        if (reason === 'not-found') return t('pairFailNotFound')
+        if (reason === 'timeout') return t('pairFailTimeout')
+        if (reason === 'http-error') return t('pairFailHttp')
+        return t('pairFailUnknown', { detail: reason === '' ? t('relayUnknown') : reason })
+      }
+
+      /** Fold one /collab pair status payload into the state machine (missing fields degrade). */
+      const applyPairStatus = (value) => {
+        if (value === null || typeof value !== 'object') {
+          setPairStatus(null)
+          setPairState('unavailable')
+          return
+        }
+        setPairStatus(value)
+        if (value.ok === false) {
+          setPairState('failed')
+          return
+        }
+        if (value.paired === true) {
+          setPairState('connected')
+          return
+        }
+        setPairState(pairCodeRef.current === '' ? 'idle' : 'waiting')
+      }
+
+      const readPairStatus = async (sessionId) => {
+        const value = await runCommand(commandsRef.current, sessionId, '/collab pair {"action":"status"}')
+        if (workIdRef.current === sessionId) applyPairStatus(value)
+        return value
+      }
+
+      const pairRotate = async () => {
+        if (workId === undefined) return
+        const sessionId = workId
+        setPairBusy(true)
+        setPairState('generating')
+        setPairError(null)
+        setPairMessage(null)
+        try {
+          const line = `/collab pair ${JSON.stringify({ action: 'rotate', ...(pairNtfy ? { ntfy: true } : {}) })}`
+          const value = await runCommand(commandsRef.current, sessionId, line)
+          if (workIdRef.current !== sessionId) return
+          const code = value !== null && typeof value === 'object' && typeof value.code === 'string' ? normalizePairCode(value.code) : ''
+          pairCodeRef.current = code
+          setPairCode(code)
+          setPairMeta(value !== null && typeof value === 'object' ? value : null)
+          if (code === '') {
+            setPairState('failed')
+            setPairError(t('pairFailUnknown', { detail: t('relayUnknown') }))
+            return
+          }
+          setPairState('waiting')
+          setPairMessage(t('pairRotated'))
+        } catch (cause) {
+          if (workIdRef.current !== sessionId) return
+          setPairState('failed')
+          setPairError(t('pairFailUnknown', { detail: errorText(cause) }))
+        } finally {
+          setPairBusy(false)
+        }
+      }
+
+      const pairRotateConfirmed = () => {
+        if (pairBusy) return
+        if (pairCodeRef.current !== '' && typeof window.confirm === 'function' && !window.confirm(t('pairConfirmRotate'))) return
+        void pairRotate()
+      }
+
+      const pairRefresh = async () => {
+        if (workId === undefined) return
+        setPairBusy(true)
+        setPairError(null)
+        try {
+          const value = await readPairStatus(workId)
+          if (value !== null && typeof value === 'object' && value.paired === true) setPairMessage(t('pairJoinDone'))
+        } catch (cause) {
+          setPairStatus(null)
+          setPairState('unavailable')
+          setPairError(errorText(cause))
+        } finally {
+          setPairBusy(false)
+        }
+      }
+
+      const pairJoin = async () => {
+        if (workId === undefined) return
+        const code = normalizePairCode(pairJoinDraft)
+        if (code.length !== PAIR_CODE_LENGTH) {
+          setPairError(t('pairJoinTooShort'))
+          return
+        }
+        const sessionId = workId
+        setPairBusy(true)
+        setPairState('joining')
+        setPairError(null)
+        setPairMessage(null)
+        try {
+          const line = `/collab pair ${JSON.stringify({ action: 'join', code, ...(pairNtfy ? { ntfy: true } : {}) })}`
+          const value = await runCommand(commandsRef.current, sessionId, line)
+          if (workIdRef.current !== sessionId) return
+          const joined = value !== null && typeof value === 'object' && value.ok !== false
+            && (value.state === undefined || value.state === 'connected')
+          if (joined) {
+            setPairStatus({
+              ok: true,
+              paired: true,
+              peer: value.peer ?? null,
+              transport: typeof value.transport === 'string' ? value.transport : 'lan',
+              room: value.room,
+            })
+            setPairState('connected')
+            setPairMessage(t('pairJoinDone'))
+            setPairJoinDraft('')
+            await loadBoard(sessionId).catch(() => undefined)
+            return
+          }
+          setPairState('failed')
+          setPairError(pairFailText(value))
+        } catch (cause) {
+          if (workIdRef.current !== sessionId) return
+          setPairState('failed')
+          setPairError(t('pairFailUnknown', { detail: errorText(cause) }))
+        } finally {
+          setPairBusy(false)
+        }
+      }
+
+      const pairUnpair = async () => {
+        if (workId === undefined) return
+        if (typeof window.confirm === 'function' && !window.confirm(t('pairConfirmUnpair'))) return
+        const sessionId = workId
+        setPairBusy(true)
+        setPairError(null)
+        setPairMessage(null)
+        try {
+          await runCommand(commandsRef.current, sessionId, '/collab pair {"action":"unpair"}')
+          if (workIdRef.current !== sessionId) return
+          pairCodeRef.current = ''
+          setPairCode('')
+          setPairMeta(null)
+          setPairStatus(null)
+          setPairState('idle')
+          setPairMessage(t('pairUnpaired'))
+          await loadBoard(sessionId).catch(() => undefined)
+        } catch (cause) {
+          if (workIdRef.current !== sessionId) return
+          setPairError(errorText(cause))
+        } finally {
+          setPairBusy(false)
+        }
+      }
+
+      /** Link one peer worker through the existing /collab remote link action. */
+      const pairLinkWorker = async (row) => {
+        if (workId === undefined || row === null || row === undefined) return
+        const device = row.device !== '' ? row.device : pairPeerDeviceName
+        if (device === '') {
+          setPairError(t('remoteMissing'))
+          return
+        }
+        const sessionId = workId
+        setPairBusy(true)
+        setPairError(null)
+        setPairMessage(null)
+        try {
+          const line = `/collab remote ${JSON.stringify({ action: 'link', device, worker: row.alias, name: row.label === row.alias ? '' : row.label })}`
+          await runCommand(commandsRef.current, sessionId, line)
+          if (workIdRef.current !== sessionId) return
+          setPairMessage(t('remoteLinkDone'))
+          await loadBoard(sessionId).catch(() => undefined)
+        } catch (cause) {
+          if (workIdRef.current !== sessionId) return
+          setPairError(errorText(cause))
+        } finally {
+          setPairBusy(false)
+        }
+      }
+
+      /**
+       * While a fresh pairing code is on screen, watch for the peer: at most 20 checks, 3s apart.
+       * Bounded on purpose — the page does not poll for anything else.
+       */
+      React.useEffect(() => {
+        if (pairState !== 'waiting' || workId === undefined) return undefined
+        let cancelled = false
+        let attempts = 0
+        let handle = null
+        const step = async () => {
+          if (cancelled) return
+          attempts += 1
+          try {
+            const value = await runCommand(commandsRef.current, workId, '/collab pair {"action":"status"}')
+            if (cancelled || workIdRef.current !== workId) return
+            if (value !== null && typeof value === 'object' && value.paired === true) {
+              applyPairStatus(value)
+              setPairMessage(t('pairJoinDone'))
+              void loadBoard(workId).catch(() => undefined)
+              return
+            }
+            if (value !== null && typeof value === 'object') setPairStatus(value)
+          } catch {
+            // Keep waiting; the manual "refresh status" button is still there.
+          }
+          if (!cancelled && attempts < PAIR_POLL_LIMIT) handle = setTimeout(step, PAIR_POLL_MS)
+        }
+        handle = setTimeout(step, PAIR_POLL_MS)
+        return () => {
+          cancelled = true
+          if (handle !== null) clearTimeout(handle)
+        }
+      }, [pairState, workId])
+
       const links = board !== null && Array.isArray(board.links) ? board.links : []
       const messageLang = board !== null && board.language === 'en' ? 'en' : 'zh'
       const associated = links.filter((link) => link.status === 'active' || link.mode === 'permanent')
@@ -1027,6 +1455,28 @@ window.__ModuleLoader__.load({
       const role = managed.length > 0 ? 'manager' : mine === undefined ? null : 'worker'
       const managerProject = managed.find((link) => typeof link.project === 'string' && link.project !== '')?.project ?? ''
       const peerChoices = sessions.filter((row) => row.id !== workId)
+
+      /** Only worker conversations need the extra status read (the bar at the top of the page). */
+      React.useEffect(() => {
+        if (workId === undefined || role !== 'worker') {
+          setWorkerStatus(null)
+          return undefined
+        }
+        let cancelled = false
+        const load = async () => {
+          try {
+            const value = await runCommand(commandsRef.current, workId, '/collab status')
+            if (cancelled || workIdRef.current !== workId) return
+            setWorkerStatus(value !== null && typeof value === 'object' ? value : null)
+          } catch {
+            if (!cancelled) setWorkerStatus(null)
+          }
+        }
+        void load()
+        return () => {
+          cancelled = true
+        }
+      }, [workId, role])
 
       /** What the stage queue can pass as the worker parameter for one board link. */
       const stageRef = (link) => (typeof link.linkId === 'string' && link.linkId !== '' ? link.linkId : link.worker)
@@ -1299,6 +1749,102 @@ window.__ModuleLoader__.load({
         : ''
       const relayErrorKnown = relayHasField('lastError')
 
+      // ------------------------------------------------------------- pairing view
+      const pairPeer = pairStatus !== null && typeof pairStatus === 'object' && pairStatus.peer !== null && pairStatus.peer !== undefined && typeof pairStatus.peer === 'object'
+        ? pairStatus.peer
+        : null
+      const pairTransport = pairStatus !== null && typeof pairStatus === 'object' && typeof pairStatus.transport === 'string'
+        ? pairStatus.transport
+        : 'off'
+      const pairPaired = pairState === 'connected' || (pairStatus !== null && typeof pairStatus === 'object' && pairStatus.paired === true)
+      const ntfyAvailable = pairStatus !== null && typeof pairStatus === 'object' && typeof pairStatus.ntfyAvailable === 'boolean'
+        ? pairStatus.ntfyAvailable
+        : null
+      const pairPeerDeviceName = pairPeer !== null && typeof pairPeer.deviceName === 'string' ? pairPeer.deviceName : ''
+      const pairPeerAddress = pairPeer !== null && typeof pairPeer.address === 'string' ? pairPeer.address : ''
+      const pairPeerPort = pairPeer !== null && Number.isFinite(pairPeer.port) ? pairPeer.port : null
+      const pairTransportText = (value) => (value === 'lan' ? t('pairTransportLan') : value === 'ntfy' ? t('pairTransportNtfy') : t('pairTransportOff'))
+      // LAN transport is direct, so "paired" already means connected; the ntfy path reuses the relay health.
+      const pairHealthLabel = pairTransport === 'lan' ? t('relayConnected') : relayHealthLabel
+      const pairHealthColor = pairTransport === 'lan' ? 'var(--dsw-alias-state-success-primary)' : relayHealthColor
+      const pairCodeDisplay = formatPairCode(pairCode)
+      const pairJoinDisplay = formatPairCode(pairJoinDraft)
+      const pairJoinShort = pairJoinDraft !== '' && pairJoinDraft.length !== PAIR_CODE_LENGTH
+      const pairMetaAddress = pairMeta !== null && typeof pairMeta === 'object' && typeof pairMeta.address === 'string' ? pairMeta.address : ''
+      const pairMetaPort = pairMeta !== null && typeof pairMeta === 'object' && pairMeta.httpPort !== undefined ? pairMeta.httpPort : t('relayUnknown')
+      /**
+       * Peer workers may arrive as peer.workers / workers / peer.aliases. Anything missing degrades to
+       * an empty list (the card then explains how to register an alias on the peer device).
+       */
+      const pairWorkerRows = (() => {
+        const buckets = []
+        if (pairPeer !== null && Array.isArray(pairPeer.workers)) buckets.push(...pairPeer.workers)
+        if (pairStatus !== null && typeof pairStatus === 'object' && Array.isArray(pairStatus.workers)) buckets.push(...pairStatus.workers)
+        if (pairPeer !== null && Array.isArray(pairPeer.aliases)) buckets.push(...pairPeer.aliases)
+        const rows = []
+        const seen = new Set()
+        for (const entry of buckets) {
+          let row = null
+          if (typeof entry === 'string' && entry !== '') {
+            row = { alias: entry, label: entry, device: pairPeerDeviceName, online: null }
+          } else if (entry !== null && typeof entry === 'object') {
+            const alias = typeof entry.alias === 'string' ? entry.alias : typeof entry.name === 'string' ? entry.name : ''
+            if (alias !== '') {
+              row = {
+                alias,
+                label: typeof entry.label === 'string' && entry.label !== '' ? entry.label : alias,
+                device: typeof entry.device === 'string' && entry.device !== '' ? entry.device : pairPeerDeviceName,
+                online: typeof entry.online === 'boolean' ? entry.online : null,
+              }
+            }
+          }
+          if (row === null || seen.has(row.alias)) continue
+          seen.add(row.alias)
+          rows.push(row)
+        }
+        return rows
+      })()
+      const remoteLinksByAlias = new Map()
+      for (const link of links) {
+        if (link.remote !== null && link.remote !== undefined && typeof link.remote === 'object' && typeof link.remote.alias === 'string') {
+          remoteLinksByAlias.set(link.remote.alias, link)
+        }
+      }
+      const pairSummaryText = pairPaired
+        ? t('pairSummaryPaired', {
+          device: pairPeerDeviceName === '' ? t('relayUnknown') : pairPeerDeviceName,
+          transport: pairTransportText(pairTransport),
+        })
+        : pairState === 'waiting' ? t('pairSummaryWaiting') : t('pairSummaryIdle')
+
+      const pairWorkerRowView = (row) => {
+        const linked = remoteLinksByAlias.get(row.alias)
+        const onlineText = row.online === null ? t('pairWorkerUnknown') : row.online ? t('pairWorkerOnline') : t('pairWorkerOffline')
+        return h('div', { key: row.alias, style: S.worker },
+          h('div', { style: S.workerMain },
+            h('div', { style: S.workerName }, row.label),
+            h('div', { style: S.mono }, `${row.alias}${row.device === '' ? '' : ` · ${row.device}`}`),
+            h('div', { style: S.muted }, onlineText),
+          ),
+          linked === undefined
+            ? h('button', {
+              type: 'button',
+              style: S.primary,
+              disabled: busy || pairBusy || workId === undefined,
+              onClick: () => void pairLinkWorker(row),
+            }, t('pairWorkerLink'))
+            : h('div', { style: S.row },
+              h('span', { style: S.badge }, t('pairWorkerLinked')),
+              h('button', {
+                type: 'button',
+                style: S.danger,
+                disabled: busy || pairBusy,
+                onClick: () => removeWorker(linked.worker),
+              }, t('pairWorkerUnlink')),
+            ),
+        )
+      }
+
       const relayStatusView = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
         h('div', { style: S.muted }, t('relayStatusTitle')),
         relayState === null
@@ -1332,8 +1878,9 @@ window.__ModuleLoader__.load({
           ),
       )
 
-      const relayCard = h('div', { style: S.card },
-        cardHeadView(t('relayTitle'), h('button', { type: 'button', style: S.secondary, onClick: () => setShowRelay(false) }, t('summaryCollapse'))),
+      /** Manual hub / ntfy form: kept intact, only moved behind the advanced toggle. */
+      const relayAdvancedBody = [
+        h('h4', { style: S.cardTitle }, t('relayTitle')),
         h('p', { style: S.hint }, t('relayIntro')),
         h('label', { style: S.label }, t('relayModeLabel'),
           h('select', {
@@ -1473,6 +2020,137 @@ window.__ModuleLoader__.load({
               }, t('remoteLink')),
             ),
           ),
+      ]
+
+      /** The pairing card: one code replaces the manual form, which stays under "advanced". */
+      const pairBody = [
+        pairState === 'unavailable' ? h('p', { style: S.hint }, t('pairUnavailable')) : null,
+        pairPaired
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+            h('div', { style: S.row },
+              h('span', { style: S.badge }, t('pairConnected')),
+              h('span', { style: { ...S.badge, color: pairHealthColor } }, pairHealthLabel),
+              h('span', { style: S.muted }, pairTransportText(pairTransport)),
+              h('span', { style: S.muted }, t('pairPeerDevice', { device: pairPeerDeviceName === '' ? t('relayUnknown') : pairPeerDeviceName })),
+            ),
+            h('div', { style: S.muted }, t('pairPeerAddress', {
+              address: pairPeerAddress === '' ? t('relayUnknown') : pairPeerAddress,
+              port: pairPeerPort === null ? t('relayUnknown') : pairPeerPort,
+            })),
+            h('h4', { style: S.cardTitle }, t('pairWorkersTitle')),
+            pairWorkerRows.length === 0
+              ? h('p', { style: S.hint }, t('pairWorkersEmpty'))
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, pairWorkerRows.map(pairWorkerRowView)),
+            h('div', { style: S.row },
+              h('button', {
+                type: 'button',
+                style: S.secondary,
+                disabled: pairBusy || workId === undefined,
+                onClick: () => void pairRotateConfirmed(),
+              }, t('pairRegenerate')),
+              h('button', {
+                type: 'button',
+                style: S.danger,
+                disabled: pairBusy || workId === undefined,
+                onClick: () => void pairUnpair(),
+              }, t('pairUnpair')),
+            ),
+          )
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+            pairState === 'joining'
+              ? h('div', { style: S.row }, h('span', { style: S.muted }, t('pairJoining')))
+              : pairState === 'waiting'
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                  h('div', { style: S.muted }, t('pairCodeLabel')),
+                  h('div', { style: S.row },
+                    h('code', { style: S.pairCode }, pairCodeDisplay),
+                    h('button', {
+                      type: 'button',
+                      style: S.secondary,
+                      disabled: workId === undefined,
+                      onClick: () => void copyText(pairCodeDisplay, 'pairCopied'),
+                    }, t('pairCopyCode')),
+                    h('button', {
+                      type: 'button',
+                      style: S.secondary,
+                      disabled: pairBusy,
+                      onClick: () => void pairRefresh(),
+                    }, t('pairRefresh')),
+                  ),
+                  h('p', { style: S.hint }, t('pairCodeHint')),
+                  pairMetaAddress === ''
+                    ? null
+                    : h('div', { style: S.muted }, t('pairAddressLine', { address: pairMetaAddress, port: pairMetaPort })),
+                  h('div', { style: S.muted }, t('pairWaitingHint')),
+                  h('div', { style: S.row },
+                    h('button', {
+                      type: 'button',
+                      style: S.secondary,
+                      disabled: pairBusy,
+                      onClick: () => void pairRotateConfirmed(),
+                    }, t('pairRegenerate')),
+                  ),
+                )
+                : h('div', { style: S.row },
+                  h('button', {
+                    type: 'button',
+                    style: S.primary,
+                    disabled: pairBusy || workId === undefined,
+                    onClick: () => void pairRotate(),
+                  }, pairState === 'generating' ? t('pairGenerating') : t('pairGenerate')),
+                ),
+            h('label', { style: S.label }, t('pairJoinLabel'),
+              h('input', {
+                style: S.input,
+                value: pairJoinDisplay,
+                placeholder: t('pairJoinPlaceholder'),
+                disabled: pairBusy || workId === undefined,
+                onChange: (event) => {
+                  setPairJoinDraft(normalizePairCode(event.target.value))
+                  setPairError(null)
+                },
+              })),
+            pairJoinShort
+              ? h('p', { style: { ...S.hint, color: 'var(--dsw-alias-state-warn-primary)' } }, t('pairJoinTooShort'))
+              : null,
+            h('div', { style: S.row },
+              h('button', {
+                type: 'button',
+                style: S.primary,
+                disabled: pairBusy || pairJoinShort || workId === undefined,
+                onClick: () => void pairJoin(),
+              }, t('pairJoin')),
+            ),
+            h('label', { style: { ...S.label, flexDirection: 'row', alignItems: 'center', gap: 8 } },
+              h('input', {
+                type: 'checkbox',
+                checked: pairNtfy,
+                disabled: pairBusy || ntfyAvailable === false || workId === undefined,
+                onChange: (event) => setPairNtfy(event.target.checked === true),
+              }),
+              h('span', null, t('pairNtfyToggle')),
+            ),
+            pairNtfy ? h('p', { style: S.hint }, t('pairNtfyHint')) : null,
+            ntfyAvailable === false ? h('p', { style: S.hint }, t('pairNtfyUnavailable')) : null,
+          ),
+        pairError !== null ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-error-primary)' } }, pairError) : null,
+        pairMessage !== null ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-success-primary)' } }, pairMessage) : null,
+        h('div', { style: S.row },
+          h('button', {
+            type: 'button',
+            style: S.secondary,
+            disabled: workId === undefined,
+            onClick: () => setShowAdvanced(!showAdvanced),
+          }, showAdvanced ? t('advancedHide') : t('advancedOpen')),
+        ),
+        showAdvanced
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } }, ...relayAdvancedBody)
+          : null,
+      ]
+
+      const relayCard = h('div', { style: S.card },
+        cardHeadView(t('pairTitle'), h('button', { type: 'button', style: S.secondary, onClick: () => setShowRelay(false) }, t('summaryCollapse'))),
+        ...pairBody,
       )
 
       const stageRow = (stage, index) => {
@@ -1821,18 +2499,11 @@ window.__ModuleLoader__.load({
       }
 
       const workTitle = sessions.find((row) => row.id === workId)?.title
-      /** Collapsed relay card shows the saved mode plus its live health in one line. */
-      const relaySummaryText = relayState === null
-        ? t('loading')
-        : typeof relayState.mode !== 'string'
-          ? t('relayUnknown')
-          : relayState.mode === 'off'
-            ? t('relaySummaryOff')
-            : t('relaySummaryLine', { mode: relayModeText(relayState.mode), health: relayHealthLabel })
+      /** Collapsed pairing card: one line about the pairing, not about the manual relay form. */
       const relaySummary = h('div', { style: S.card },
-        cardHeadView(t('relayTitle')),
+        cardHeadView(t('pairTitle')),
         h('div', { style: S.row },
-          h('span', { style: S.muted }, relaySummaryText),
+          h('span', { style: S.muted }, pairSummaryText),
           h('button', { type: 'button', style: S.secondary, onClick: () => setShowRelay(true) }, t('summaryExpand')),
         ),
       )
@@ -1842,8 +2513,55 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', style: S.secondary, onClick: () => setShowBoard(true) }, t('summaryExpand')),
         ),
       )
+
+      /** Relative age for the worker bar (seconds/minutes/hours ago); empty when unknown. */
+      const formatAgo = (ms) => {
+        if (!Number.isFinite(ms) || ms < 0) return ''
+        const seconds = Math.round(ms / 1000)
+        if (seconds < 60) return t('workerAgoSeconds', { count: seconds })
+        if (seconds < 3600) return t('workerAgoMinutes', { count: Math.round(seconds / 60) })
+        return t('workerAgoHours', { count: Math.round(seconds / 360) / 10 })
+      }
+      /**
+       * One-line worker banner: manager, round and how long ago the last report landed.
+       * /collab status is consulted first; whatever it does not return falls back to the board link.
+       */
+      const workerBar = (() => {
+        if (role !== 'worker' || mine === undefined) return null
+        const managerTitle = mine.managerTitle || mine.manager || ''
+        const round = Number.isFinite(mine.round) ? mine.round : 0
+        const pending = mine.pending !== null && mine.pending !== undefined
+        const report = mine.lastReport !== null && typeof mine.lastReport === 'object' ? mine.lastReport : null
+        const statusReport = workerStatus !== null && typeof workerStatus === 'object'
+          && workerStatus.lastReport !== null && typeof workerStatus.lastReport === 'object'
+          ? workerStatus.lastReport
+          : null
+        const stamp = statusReport !== null && typeof statusReport.relayedAt === 'string'
+          ? statusReport.relayedAt
+          : report !== null && typeof report.relayedAt === 'string' ? report.relayedAt : ''
+        const parsed = stamp === '' ? Number.NaN : Date.parse(stamp)
+        const ago = Number.isFinite(parsed) ? formatAgo(Date.now() - parsed) : ''
+        const text = pending
+          ? t('workerBarPending', { manager: managerTitle, round })
+          : report === null
+            ? t('workerBarNoReport', { manager: managerTitle, round })
+            : t('workerBarLine', { manager: managerTitle, round, ago: ago === '' ? t('relayUnknown') : ago })
+        return h('div', { style: { ...S.card, flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 12px' } },
+          h('span', { style: S.badge }, t('workerTitle')),
+          h('span', { style: S.muted }, text),
+          h('button', {
+            type: 'button',
+            style: S.secondary,
+            disabled: workId === undefined,
+            onClick: () => void copyWorkerId(),
+          }, t('workerBarCopyId')),
+          barCopy === 'copied' ? h('span', { style: S.muted }, t('pairCopied')) : null,
+          barCopy === 'failed' ? h('span', { style: { ...S.muted, color: 'var(--dsw-alias-state-warn-primary)' } }, t('pairCopyFailed')) : null,
+        )
+      })()
       return h('div', { style: S.page },
         header,
+        workerBar,
         feedback,
         quickGuide,
         sectionTitleView(workTitle === undefined ? t('currentTitle') : `${t('currentTitle')} · ${workTitle}`),

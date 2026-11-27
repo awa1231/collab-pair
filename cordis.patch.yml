@@ -1,6 +1,6 @@
 - insert:
     - id: collab-pair
-      name: '@local/collab-pair'
+      name: 'dsh-collab-pair'
       config:
         maxRounds: 0
         maxRelayChars: 12000
