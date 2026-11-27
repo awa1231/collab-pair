@@ -86,12 +86,14 @@ DSH is local-first: the signed-in account identifies devices but does not relay 
 
 1. On device A, in the manager conversation: `/collab pair code` → a 12-character code such as `K7M2-9QX4-3F` (three groups; the last character is a checksum).
 2. On device B, in the conversation that should reach A: `/collab pair join {"code":"K7M2-9QX4-3F"}`. Input tolerates spaces, hyphens, case, and `0`/`O`, `1`/`I`/`L`, `U`/`V` mix-ups.
-3. A's workers now appear in B's remote-worker list; link one, then dispatch/report works exactly like a local worker (including stage queue).
+3. A's workers now appear in B's remote-worker list; link or unlink one there, then dispatch/report works exactly like a local worker (including stage queue).
 
+- **Transport modes:** `join` accepts `transport: "auto" | "lan" | "ntfy"`. `auto` (default) tries LAN first and then falls back to ntfy; `lan` never silently falls back (a missing peer fails); `ntfy` skips UDP entirely.
 - **LAN first:** the hub is embedded and discovered by UDP broadcast on port **41234**; both devices must be on the same layer-2 network. The OS firewall may ask for permission on first use — allow it. The embedded hub listens on a dynamic local port.
 - **Cross-network fallback:** ntfy.sh. Messages pass through a public server, are **not end-to-end encrypted**, and share the free quota (about 250 publishes/day/IP). The UI states this before enabling it.
 - **The code is the credential:** anyone holding it can join. `/collab pair rotate` generates a new code and invalidates the old one immediately; `/collab pair unpair` disconnects.
-- `/collab pair status` shows the current transport and peer. `join` failures carry a reason: `bad-code` (length/checksum), `not-found` (no matching device), `timeout` (discovery), `http-error` (the discovered hub rejected the request).
+- `/collab pair status` shows `transport`, `peer`, and `workers` (also mirrored as `peer.workers`). Each worker row is `{ alias, label, device, online }`; the same list is what the remote-worker card renders for link/unlink. An empty list is `[]`, never `undefined`.
+- `join` failures carry a reason: `bad-code` (length/checksum), `not-found` (no matching device), `timeout` (discovery), `http-error` (the discovered hub rejected the request), `no-transport` (neither LAN nor ntfy is available for the requested mode).
 - The manual hub setup below remains available as the **advanced** path (custom URL/token/room).
 
 | `join` reason | Meaning |
@@ -100,6 +102,7 @@ DSH is local-first: the signed-in account identifies devices but does not relay 
 | `not-found` | no device advertises this code on the current network/topic |
 | `timeout` | UDP discovery or the HTTP handshake did not complete in time |
 | `http-error` | the discovered hub returned an error (token/room mismatch, blocked port) |
+| `no-transport` | no usable transport: LAN did not answer and ntfy is unavailable/disabled |
 
 ### Manual hub (advanced)
 
@@ -158,6 +161,7 @@ A human can pre-write several large stages for one worker; finishing one dispatc
 
 - Add stages in the manager's **Stage queue** card, or with `collab_stage({ action: "add", worker, title, prompt, acceptance })`.
 - `start` dispatches the first pending stage; when its acceptance passes, `complete` marks it done and dispatches the next pending stage in the same call.
+- `complete` accepts an acceptance result: `verdict: "passed" | "rejected"` plus an optional `note`. The stage view then carries `verdict`, `verdictNote` and `completedAt`; a rejected stage becomes `failed` and can be retried with `retry` (retrying a non-failed stage is an error).
 - A stage is a normal round: the worker reports as usual, and `complete` waits until no round is pending.
 - The queue is stored on the worker link; `remove` deletes a pending stage, `clear` removes all pending stages.
 
@@ -406,12 +410,14 @@ DSH 是本地优先的：登录账号只用来识别设备，并不会在设备�
 
 1. 设备 A，在项目经理对话里：`/collab pair code` → 显示 12 位配对码，例如 `K7M2-9QX4-3F`（分 3 组，末位是校验位）。
 2. 设备 B，在要访问 A 的对话里：`/collab pair join {"code":"K7M2-9QX4-3F"}`。输入容忍空格/连字符、大小写，以及 `0`/`O`、`1`/`I`/`L`、`U`/`V` 混淆。
-3. A 的员工会出现在 B 的远端员工列表；关联后派发/回报与本机员工无差别（阶段队列同样适用）。
+3. A 的员工会出现在 B 的远端员工列表；在那里关联或解除，之后派发/回报与本机员工无差别（阶段队列同样适用）。
 
+- **传输模式**：`join` 接受 `transport: "auto" | "lan" | "ntfy"`。`auto`（默认）先局域网、失败再回退 ntfy；`lan` 不会静默回退（没有对端就失败）；`ntfy` 完全跳过 UDP。
 - **局域网优先**：hub 内嵌在插件里，通过 UDP 广播端口 **41234** 发现；两台设备需在同一二层网络。首次使用时系统防火墙可能弹窗，请允许；内嵌 hub 使用动态本地端口。
 - **跨网络回退**：ntfy.sh。消息经过公共服务器，**不是端到端加密**，且有免费配额（约 250 次发布/IP/天）；启用前界面会明确提示。
 - **码即密钥**：拿到码即可加入。`/collab pair rotate` 生成新码并立即使旧码失效；`/collab pair unpair` 断开配对。
-- `/collab pair status` 显示当前传输方式与对端。`join` 失败会返回原因：`bad-code`（长度/校验失败）、`not-found`（没有设备应答）、`timeout`（发现超时）、`http-error`（发现的 hub 拒绝请求）。
+- `/collab pair status` 显示 `transport`、`peer` 和 `workers`（同时镜像在 `peer.workers`）。每个员工行是 `{ alias, label, device, online }`，界面用它渲染远端员工列表并做关联/解除；空列表是 `[]`，不是 `undefined`。
+- `join` 失败会返回原因：`bad-code`（长度/校验失败）、`not-found`（没有设备应答）、`timeout`（发现超时）、`http-error`（发现的 hub 拒绝请求）、`no-transport`（所选模式下局域网与 ntfy 都不可用）。
 - 下面的手动 hub 配置仍然保留，作为**高级**路径（自定义 URL/token/room）。
 
 | `join` 失败原因 | 含义 |
@@ -420,6 +426,7 @@ DSH 是本地优先的：登录账号只用来识别设备，并不会在设备�
 | `not-found` | 当前网络/主题上没有设备应答这个码 |
 | `timeout` | UDP 发现或 HTTP 握手超时 |
 | `http-error` | 发现的 hub 返回错误（token/room 不匹配、端口被拦等） |
+| `no-transport` | 没有可用传输：局域网无应答且 ntfy 不可用/被关闭 |
 
 ### 手动 hub（高级）
 
@@ -478,6 +485,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 - 在项目经理卡片的「阶段队列」里添加，或用 `collab_stage({ action: "add", worker, title, prompt, acceptance })`。
 - `start` 派发第一个待开始阶段；验收通过后 `complete` 标记完成，并在同一次调用里自动派发下一个待开始阶段。
+- `complete` 支持验收结论：`verdict: "passed" | "rejected"`，以及可选 `note`。阶段视图会带 `verdict`、`verdictNote`、`completedAt`；打回后阶段变为 `failed`，可用 `retry` 重试（对非 failed 阶段调 retry 会报错）。
 - 阶段本质就是普通的一轮：员工照常回报；仍有轮次在等待回报时，`complete` 会拒绝。
 - 队列保存在员工关联上；`remove` 删除待开始阶段，`clear` 清空所有待开始阶段。
 

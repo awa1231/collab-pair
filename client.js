@@ -125,8 +125,6 @@ window.__ModuleLoader__.load({
         linkDone: '已关联员工。接下来在项目经理对话里派发任务。',
         workerPrefixHint: '关联后两个对话的标题会自动加上【项目经理】/【员工】前缀，解除时自动去掉。',
         managerTitle: '项目经理',
-        managing: '正在管理',
-        workerCount: '个员工',
         workerTitle: '员工',
         workerHint: '这个对话是员工角色；项目目标与验收由项目经理掌握。',
         leave: '退出协作',
@@ -214,6 +212,19 @@ window.__ModuleLoader__.load({
         pairUnavailable: '配对服务不可用（当前宿主版本没有 /collab pair）；仍可使用下面的「高级设置」手动配置中继。',
         advancedOpen: '高级设置（手动 hub / ntfy）',
         advancedHide: '收起高级设置',
+        simpleIntro: '把对话变成协作：关联员工、派任务、验收回报。',
+        simpleRoleManager: '我是经理',
+        simpleRoleWorker: '我是员工',
+        simpleRoleNone: '未参与协作',
+        simpleStatusLine: '{role} · 当前会话：{title}',
+        simpleActionLink: '关联员工',
+        simpleActionDispatch: '派发任务',
+        simpleActionReview: '验收回报',
+        simpleActionView: '查看本轮',
+        simplePairEntry: '配对',
+        simplePairConnected: '已连接 {device}',
+        simpleMore: '更多设置',
+        simpleBack: '回到简洁视图',
         workerBarPending: '我是 {manager} 的员工 · 第 {round} 轮 · 等待本轮回报',
         workerBarLine: '我是 {manager} 的员工 · 第 {round} 轮 · 上次回报 {ago}',
         workerBarNoReport: '我是 {manager} 的员工 · 第 {round} 轮 · 还没有回报',
@@ -312,7 +323,6 @@ window.__ModuleLoader__.load({
         stageStatusActive: '进行中',
         stageStatusDone: '已完成',
         stageStart: '开始',
-        stageComplete: '完成并发下一阶段',
         stageRemove: '删除',
         stageClear: '清空阶段',
         stageCleared: '阶段已清空。',
@@ -320,6 +330,20 @@ window.__ModuleLoader__.load({
         stageBlockedPending: '这个员工本轮任务还没有回报，先验收这一轮，再开始或推进阶段。',
         stageBlockedActive: '已有进行中的阶段：先「完成并发下一阶段」，才能开始新的阶段。',
         stageBlockedPrevious: '请先开始或完成前一个阶段，再开始这一个。',
+        stagePass: '通过验收',
+        stageReject: '打回',
+        stageRejectNoteLabel: '打回原因（可选）',
+        stageRejectSubmit: '确认打回',
+        stageRejectCancel: '取消',
+        stageVerdictPassed: '通过',
+        stageVerdictRejected: '打回',
+        stageVerdictNoteLine: '打回原因：{note}',
+        stageCompletedAt: '完成于 {ago}',
+        stageRetry: '重试本阶段',
+        stageRetryHint: '重试会把该阶段重新排队为「待开始」。',
+        stageStatusFailed: '失败',
+        stageSummaryFailed: ' · 失败 {failed}',
+        stageRetried: '已重新排队。',
         menuSetManager: '设为项目经理并启动',
         menuWorkerName: '新员工名字',
         menuWorkerDefault: '员工',
@@ -406,8 +430,6 @@ window.__ModuleLoader__.load({
         linkDone: 'Worker linked. Dispatch tasks from the manager conversation.',
         workerPrefixHint: 'Linking adds a 【项目经理】/【员工】 prefix to both titles; unlinking removes it.',
         managerTitle: 'Project manager',
-        managing: 'Managing',
-        workerCount: 'workers',
         workerTitle: 'Worker',
         workerHint: 'This conversation is a worker; the project goal and acceptance stay with the project manager.',
         leave: 'Leave',
@@ -495,6 +517,19 @@ window.__ModuleLoader__.load({
         pairUnavailable: 'Pairing is unavailable in this host build (no /collab pair); use Advanced settings below to configure the relay manually.',
         advancedOpen: 'Advanced (manual hub / ntfy)',
         advancedHide: 'Hide advanced settings',
+        simpleIntro: 'Link workers, dispatch tasks, review reports.',
+        simpleRoleManager: 'I am the manager',
+        simpleRoleWorker: 'I am a worker',
+        simpleRoleNone: 'Not in a collaboration',
+        simpleStatusLine: '{role} · current conversation: {title}',
+        simpleActionLink: 'Link a worker',
+        simpleActionDispatch: 'Dispatch a task',
+        simpleActionReview: 'Review the report',
+        simpleActionView: 'View this round',
+        simplePairEntry: 'Pair',
+        simplePairConnected: 'Connected {device}',
+        simpleMore: 'More settings',
+        simpleBack: 'Back to simple view',
         workerBarPending: 'Worker under {manager} · round {round} · waiting for this round',
         workerBarLine: 'Worker under {manager} · round {round} · last report {ago}',
         workerBarNoReport: 'Worker under {manager} · round {round} · no report yet',
@@ -593,7 +628,6 @@ window.__ModuleLoader__.load({
         stageStatusActive: 'Active',
         stageStatusDone: 'Done',
         stageStart: 'Start',
-        stageComplete: 'Complete and dispatch next',
         stageRemove: 'Remove',
         stageClear: 'Clear stages',
         stageCleared: 'Stages cleared.',
@@ -601,6 +635,20 @@ window.__ModuleLoader__.load({
         stageBlockedPending: 'This worker has an unreported round; review it before starting or advancing a stage.',
         stageBlockedActive: 'A stage is already active; complete it before starting another.',
         stageBlockedPrevious: 'Start or finish the previous stage first.',
+        stagePass: 'Pass review',
+        stageReject: 'Send back',
+        stageRejectNoteLabel: 'Reason (optional)',
+        stageRejectSubmit: 'Confirm send-back',
+        stageRejectCancel: 'Cancel',
+        stageVerdictPassed: 'Passed',
+        stageVerdictRejected: 'Sent back',
+        stageVerdictNoteLine: 'Reason: {note}',
+        stageCompletedAt: 'Completed {ago}',
+        stageRetry: 'Retry this stage',
+        stageRetryHint: 'Retrying puts this stage back in the pending queue.',
+        stageStatusFailed: 'Failed',
+        stageSummaryFailed: ' · {failed} failed',
+        stageRetried: 'Queued again.',
         menuSetManager: 'Set as project manager (start)',
         menuWorkerName: 'New worker name',
         menuWorkerDefault: 'Worker',
@@ -740,6 +788,10 @@ window.__ModuleLoader__.load({
       const [pairNtfy, setPairNtfy] = React.useState(false)
       const [workerStatus, setWorkerStatus] = React.useState(null)
       const [barCopy, setBarCopy] = React.useState('')
+      const [rejectStageId, setRejectStageId] = React.useState('')
+      const [rejectNote, setRejectNote] = React.useState('')
+      const [simpleMode, setSimpleMode] = React.useState(true)
+      const [simplePairStep, setSimplePairStep] = React.useState('none')
       const commandsRef = React.useRef(commands)
       commandsRef.current = commands
       const workIdRef = React.useRef(workId)
@@ -1500,7 +1552,15 @@ window.__ModuleLoader__.load({
       const stageStatusOf = (value) => {
         if (value === 'active') return { label: t('stageStatusActive'), color: 'var(--dsw-alias-state-success-primary)' }
         if (value === 'done') return { label: t('stageStatusDone'), color: 'var(--dsw-alias-label-secondary)' }
+        if (value === 'failed') return { label: t('stageStatusFailed'), color: 'var(--dsw-alias-state-error-primary)' }
         return { label: t('stageStatusPending'), color: 'var(--dsw-alias-state-warn-primary)' }
+      }
+      /** Verdict badge for a finished stage; null on rows that never carried one (old data). */
+      const stageVerdictOf = (stage) => {
+        const verdict = typeof stage.verdict === 'string' ? stage.verdict : ''
+        if (verdict === 'passed') return { label: t('stageVerdictPassed'), color: 'var(--dsw-alias-state-success-primary)' }
+        if (verdict === 'rejected') return { label: t('stageVerdictRejected'), color: 'var(--dsw-alias-state-warn-primary)' }
+        return null
       }
       const clearStages = () => {
         if (workId === undefined || stageLink === undefined) return
@@ -1511,7 +1571,19 @@ window.__ModuleLoader__.load({
       const runStage = (payload) => {
         if (workId === undefined || stageLink === undefined) return
         const line = `/collab stage ${JSON.stringify({ ...payload, worker: stageRef(stageLink) })}`
-        void runAction(line, payload.action === 'remove' ? t('stageRemoved') : payload.action === 'complete' ? t('stageFinished') : t('stageStarted'))
+        const success = payload.action === 'remove'
+          ? t('stageRemoved')
+          : payload.action === 'complete'
+            ? t('stageFinished')
+            : payload.action === 'retry' ? t('stageRetried') : t('stageStarted')
+        void runAction(line, success)
+      }
+      /** Submit the "rejected" verdict with an optional note (no browser prompt). */
+      const submitStageReject = () => {
+        const note = rejectNote.trim()
+        setRejectStageId('')
+        setRejectNote('')
+        runStage({ action: 'complete', verdict: 'rejected', ...(note === '' ? {} : { note }) })
       }
       const addStage = () => {
         if (workId === undefined || stageLink === undefined) return
@@ -1535,6 +1607,14 @@ window.__ModuleLoader__.load({
         if (seconds < 60) return t('seconds', { count: seconds })
         if (seconds < 3600) return t('minutes', { count: Math.round(seconds / 60) })
         return t('hours', { count: Math.round(seconds / 360) / 10 })
+      }
+      /** Relative age for stage completion and the worker banner, empty when unknown. */
+      const formatAgo = (ms) => {
+        if (!Number.isFinite(ms) || ms < 0) return ''
+        const seconds = Math.round(ms / 1000)
+        if (seconds < 60) return t('workerAgoSeconds', { count: seconds })
+        if (seconds < 3600) return t('workerAgoMinutes', { count: Math.round(seconds / 60) })
+        return t('workerAgoHours', { count: Math.round(seconds / 360) / 10 })
       }
       const stateOf = (link) => {
         if (link.status !== 'active') return { label: t('finished'), color: 'var(--dsw-alias-label-secondary)' }
@@ -1772,6 +1852,10 @@ window.__ModuleLoader__.load({
       const pairJoinShort = pairJoinDraft !== '' && pairJoinDraft.length !== PAIR_CODE_LENGTH
       const pairMetaAddress = pairMeta !== null && typeof pairMeta === 'object' && typeof pairMeta.address === 'string' ? pairMeta.address : ''
       const pairMetaPort = pairMeta !== null && typeof pairMeta === 'object' && pairMeta.httpPort !== undefined ? pairMeta.httpPort : t('relayUnknown')
+      // A host that is already paired still knows its current code, so it stays re-sharable after a reload.
+      const pairStatusCode = pairStatus !== null && typeof pairStatus === 'object' && typeof pairStatus.code === 'string' && pairStatus.code !== ''
+        ? formatPairCode(pairStatus.code)
+        : ''
       /**
        * Peer workers may arrive as peer.workers / workers / peer.aliases. Anything missing degrades to
        * an empty list (the card then explains how to register an alias on the peer device).
@@ -2037,6 +2121,17 @@ window.__ModuleLoader__.load({
               address: pairPeerAddress === '' ? t('relayUnknown') : pairPeerAddress,
               port: pairPeerPort === null ? t('relayUnknown') : pairPeerPort,
             })),
+            pairStatusCode === ''
+              ? null
+              : h('div', { style: S.row },
+                h('span', { style: S.muted }, t('pairCodeLabel')),
+                h('code', { style: S.pairCode }, pairStatusCode),
+                h('button', {
+                  type: 'button',
+                  style: S.secondary,
+                  disabled: workId === undefined,
+                  onClick: () => void copyText(pairStatusCode, 'pairCopied'),
+                }, t('pairCopyCode'))),
             h('h4', { style: S.cardTitle }, t('pairWorkersTitle')),
             pairWorkerRows.length === 0
               ? h('p', { style: S.hint }, t('pairWorkersEmpty'))
@@ -2155,21 +2250,55 @@ window.__ModuleLoader__.load({
 
       const stageRow = (stage, index) => {
         const status = stageStatusOf(stage.status)
+        const stageId = typeof stage.id === 'string' ? stage.id : String(index)
         const isFirstPending = stage.status === 'pending' && index === firstPendingIndex
         const startBlockedReason = stageStartBlocked !== null
           ? stageStartBlocked
           : isFirstPending ? null : t('stageBlockedPrevious')
         const stageSummary = typeof stage.summary === 'string' ? stage.summary.trim() : ''
-        return h('div', { key: typeof stage.id === 'string' ? stage.id : String(index), style: S.taskRow },
+        const verdict = stage.status === 'done' ? stageVerdictOf(stage) : null
+        const verdictNote = verdict !== null && typeof stage.verdictNote === 'string' ? stage.verdictNote.trim() : ''
+        const completedAgo = verdict !== null && Number.isFinite(stage.completedAt) ? formatAgo(Date.now() - stage.completedAt) : ''
+        const rejecting = stage.status === 'active' && rejectStageId === stageId
+        return h('div', { key: stageId, style: S.taskRow },
           h('div', { style: S.taskMain },
             h('div', { style: S.taskTitle }, `${index + 1}. ${typeof stage.title === 'string' && stage.title !== '' ? stage.title : t('stageUntitled')}`),
             h('p', { style: S.taskText }, typeof stage.prompt === 'string' && stage.prompt !== '' ? stage.prompt : t('stagePromptEmpty')),
             stage.status === 'done' && stageSummary !== ''
               ? h('div', { style: S.muted }, stageSummary)
               : null,
+            verdictNote === '' ? null : h('div', { style: S.muted }, t('stageVerdictNoteLine', { note: verdictNote })),
+            completedAgo === '' ? null : h('div', { style: S.muted }, t('stageCompletedAt', { ago: completedAgo })),
+            stage.status === 'failed' ? h('div', { style: S.hint }, t('stageRetryHint')) : null,
+            rejecting
+              ? h('div', { style: S.row },
+                h('input', {
+                  style: { ...S.input, flex: 1, minWidth: 160 },
+                  value: rejectNote,
+                  placeholder: t('stageRejectNoteLabel'),
+                  disabled: busy,
+                  onChange: (event) => setRejectNote(event.target.value),
+                }),
+                h('button', {
+                  type: 'button',
+                  style: S.primary,
+                  disabled: busy || stageCompleteBlocked !== null,
+                  onClick: submitStageReject,
+                }, t('stageRejectSubmit')),
+                h('button', {
+                  type: 'button',
+                  style: S.secondary,
+                  disabled: busy,
+                  onClick: () => {
+                    setRejectStageId('')
+                    setRejectNote('')
+                  },
+                }, t('stageRejectCancel')))
+              : null,
           ),
           h('div', { style: S.row },
             h('span', { style: { ...S.badge, color: status.color } }, status.label),
+            verdict === null ? null : h('span', { style: { ...S.badge, color: verdict.color } }, verdict.label),
             stage.status === 'pending'
               ? h('button', {
                 type: 'button',
@@ -2188,8 +2317,29 @@ window.__ModuleLoader__.load({
                 style: S.primary,
                 disabled: busy || stageCompleteBlocked !== null,
                 title: stageCompleteBlocked === null ? undefined : stageCompleteBlocked,
-                onClick: () => void runStage({ action: 'complete' }),
-              }, t('stageComplete'))
+                onClick: () => void runStage({ action: 'complete', verdict: 'passed' }),
+              }, t('stagePass'))
+              : null,
+            stage.status === 'active'
+              ? h('button', {
+                type: 'button',
+                style: S.secondary,
+                disabled: busy || stageCompleteBlocked !== null,
+                title: stageCompleteBlocked === null ? undefined : stageCompleteBlocked,
+                onClick: () => {
+                  setRejectStageId(stageId)
+                  setRejectNote('')
+                },
+              }, t('stageReject'))
+              : null,
+            stage.status === 'failed'
+              ? h('button', {
+                type: 'button',
+                style: S.secondary,
+                disabled: busy || stageCompleteBlocked !== null,
+                title: stageCompleteBlocked === null ? undefined : stageCompleteBlocked,
+                onClick: () => void runStage({ action: 'retry' }),
+              }, t('stageRetry'))
               : null,
           ),
         )
@@ -2257,14 +2407,15 @@ window.__ModuleLoader__.load({
               stageList.map(stageRow)),
         )
       /** Collapsed stage card shows a one-line count instead of the whole form. */
+      const stageFailedCount = stageList.filter((stage) => stage.status === 'failed').length
       const stageSummaryText = stageList.length === 0
         ? t('stageSummaryEmpty')
-        : t('stageSummaryLine', {
+        : `${t('stageSummaryLine', {
           total: stageList.length,
           pending: stageList.filter((stage) => stage.status === 'pending').length,
           active: stageList.filter((stage) => stage.status === 'active').length,
           done: stageList.filter((stage) => stage.status === 'done').length,
-        })
+        })}${stageFailedCount === 0 ? '' : t('stageSummaryFailed', { failed: stageFailedCount })}`
       const stageCard = role !== 'manager' ? null : h('div', { style: S.card },
         showStage
           ? cardHeadView(t('stageTitle'), h('div', { style: S.row },
@@ -2455,7 +2606,6 @@ window.__ModuleLoader__.load({
           h('div', { style: S.card },
             h('div', { style: S.row },
               h('span', { style: S.badge }, t('managerTitle')),
-              h('span', { style: S.muted }, `${t('managing')} ${managed.length} ${t('workerCount')}`),
             ),
             h('div', { style: S.row },
               h('span', { style: S.muted }, t('projectLine', { project: managerProject || t('projectUnnamed') })),
@@ -2514,14 +2664,6 @@ window.__ModuleLoader__.load({
         ),
       )
 
-      /** Relative age for the worker bar (seconds/minutes/hours ago); empty when unknown. */
-      const formatAgo = (ms) => {
-        if (!Number.isFinite(ms) || ms < 0) return ''
-        const seconds = Math.round(ms / 1000)
-        if (seconds < 60) return t('workerAgoSeconds', { count: seconds })
-        if (seconds < 3600) return t('workerAgoMinutes', { count: Math.round(seconds / 60) })
-        return t('workerAgoHours', { count: Math.round(seconds / 360) / 10 })
-      }
       /**
        * One-line worker banner: manager, round and how long ago the last report landed.
        * /collab status is consulted first; whatever it does not return falls back to the board link.
@@ -2559,8 +2701,117 @@ window.__ModuleLoader__.load({
           barCopy === 'failed' ? h('span', { style: { ...S.muted, color: 'var(--dsw-alias-state-warn-primary)' } }, t('pairCopyFailed')) : null,
         )
       })()
+      // ------------------------------------------------------- simple (default) view
+      const simpleTitle = workTitle === undefined ? (workId === undefined ? t('relayUnknown') : workId) : workTitle
+      const simpleRoleLabel = role === 'manager' ? t('simpleRoleManager') : role === 'worker' ? t('simpleRoleWorker') : t('simpleRoleNone')
+      const simpleWaitingReview = role === 'manager' && managed.some((link) => (link.pending === null || link.pending === undefined)
+        && link.lastReport !== null && link.lastReport !== undefined)
+      const simpleActionLabel = role === 'worker'
+        ? t('simpleActionView')
+        : role === 'manager'
+          ? (simpleWaitingReview ? t('simpleActionReview') : t('simpleActionDispatch'))
+          : t('simpleActionLink')
+      const simplePairLabel = pairPaired
+        ? t('simplePairConnected', { device: pairPeerDeviceName === '' ? t('relayUnknown') : pairPeerDeviceName })
+        : t('simplePairEntry')
+      /** Pairing stays a three-step flow inside the page: entry -> generate or join -> code. */
+      const simplePairChildren = []
+      if (simplePairStep !== 'none') {
+        if (pairPaired) {
+          simplePairChildren.push(h('span', { style: S.muted }, pairPeerDeviceName === '' ? t('relayUnknown') : pairPeerDeviceName))
+          simplePairChildren.push(h('button', {
+            type: 'button',
+            style: S.danger,
+            disabled: pairBusy || workId === undefined,
+            onClick: () => void pairUnpair(),
+          }, t('pairUnpair')))
+        } else if (simplePairStep === 'join') {
+          simplePairChildren.push(h('input', {
+            style: { ...S.input, flex: 1, minWidth: 160 },
+            value: pairJoinDisplay,
+            placeholder: t('pairJoinPlaceholder'),
+            disabled: pairBusy || workId === undefined,
+            onChange: (event) => setPairJoinDraft(normalizePairCode(event.target.value)),
+          }))
+          simplePairChildren.push(h('button', {
+            type: 'button',
+            style: S.primary,
+            disabled: pairBusy || pairJoinShort || workId === undefined,
+            onClick: () => void pairJoin(),
+          }, t('pairJoin')))
+          if (pairJoinShort) {
+            simplePairChildren.push(h('span', { style: { ...S.hint, color: 'var(--dsw-alias-state-warn-primary)' } }, t('pairJoinTooShort')))
+          }
+        } else if (simplePairStep === 'code' && pairCodeDisplay !== '') {
+          simplePairChildren.push(h('code', { style: S.pairCode }, pairCodeDisplay))
+          simplePairChildren.push(h('button', {
+            type: 'button',
+            style: S.secondary,
+            disabled: workId === undefined,
+            onClick: () => void copyText(pairCodeDisplay, 'pairCopied'),
+          }, t('pairCopyCode')))
+          simplePairChildren.push(h('button', {
+            type: 'button',
+            style: S.secondary,
+            disabled: pairBusy,
+            onClick: () => void pairRotateConfirmed(),
+          }, t('pairRegenerate')))
+        } else {
+          simplePairChildren.push(h('button', {
+            type: 'button',
+            style: S.primary,
+            disabled: pairBusy || workId === undefined,
+            onClick: () => {
+              setSimplePairStep('code')
+              void pairRotate()
+            },
+          }, t('pairGenerate')))
+          simplePairChildren.push(h('button', {
+            type: 'button',
+            style: S.secondary,
+            disabled: pairBusy || workId === undefined,
+            onClick: () => setSimplePairStep('join'),
+          }, t('pairJoinLabel')))
+        }
+      }
+      if (simpleMode) {
+        return h('div', { style: S.page },
+          h('h2', { style: S.title }, t('title')),
+          h('p', { style: S.hint }, t('simpleIntro')),
+          h('p', { style: S.muted }, t('simpleStatusLine', { role: simpleRoleLabel, title: simpleTitle })),
+          h('div', { style: S.row },
+            h('button', {
+              type: 'button',
+              style: S.primary,
+              disabled: workId === undefined || sessions.length === 0,
+              onClick: () => {
+                setSimpleMode(false)
+                if (role === 'manager') setShowStage(true)
+              },
+            }, simpleActionLabel),
+          ),
+          h('div', { style: S.row },
+            h('button', {
+              type: 'button',
+              style: S.secondary,
+              disabled: workId === undefined,
+              onClick: () => setSimplePairStep(simplePairStep === 'none' ? (pairPaired ? 'paired' : 'choose') : 'none'),
+            }, simplePairLabel),
+            ...simplePairChildren,
+          ),
+          h('div', { style: S.row },
+            h('button', { type: 'button', style: S.secondary, onClick: () => setSimpleMode(false) }, t('simpleMore')),
+          ),
+          pairError !== null ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-error-primary)' } }, pairError) : null,
+          pairMessage !== null ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-success-primary)' } }, pairMessage) : null,
+          feedback,
+        )
+      }
       return h('div', { style: S.page },
         header,
+        h('div', { style: S.row },
+          h('button', { type: 'button', style: S.secondary, onClick: () => setSimpleMode(true) }, t('simpleBack')),
+        ),
         workerBar,
         feedback,
         quickGuide,

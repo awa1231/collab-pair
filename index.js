@@ -57,7 +57,7 @@ const RELAY_CONNECTED_WINDOW_MS = 60000
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.7.0'
+const ENGINE = 'collab-pair/1.8.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
@@ -73,6 +73,8 @@ const PAIR_DISCOVER_TIMEOUT_MS = 5000
 const PAIR_HUB_START_TIMEOUT_MS = 12000
 const PAIR_RATE_MAX = 5
 const PAIR_RATE_WINDOW_MS = 10000
+const PAIR_PRESENCE_INTERVAL_MS = 30000
+const PAIR_PRESENCE_ONLINE_MS = 90000
 const PAIR_HUB_SCRIPT = fileURLToPath(new URL('./hub.js', import.meta.url))
 
 /** A recoverable failure whose message is meant for the model. */
@@ -877,6 +879,8 @@ export function apply(ctx, rawConfig) {
   let pairState = null
   let pairHub = null
   let pairResponder = null
+  let presenceTimer
+  const peerPresence = new Map()
   let remoteLoopActive = false
   const queues = new Map()
   let remoteCursor = 0
@@ -929,6 +933,7 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => () => {
     alive = false
     if (watchdogTimer !== undefined) clearInterval(watchdogTimer)
+    if (presenceTimer !== undefined) clearInterval(presenceTimer)
     for (const timer of outboxTimers.values()) clearTimeout(timer)
     outboxTimers.clear()
     if (remoteOutboxTimer !== undefined) clearTimeout(remoteOutboxTimer)
@@ -938,6 +943,8 @@ export function apply(ctx, rawConfig) {
     }
   })
   if (cfg.autoNudge) watchdogTimer = setInterval(() => { void runWatchdog() }, 60000)
+  presenceTimer = setInterval(() => { if (alive) void sendPairPresence() }, PAIR_PRESENCE_INTERVAL_MS)
+  if (typeof presenceTimer.unref === 'function') presenceTimer.unref()
   setTimeout(() => { void recoverPendingLinks() }, 5000)
   setTimeout(() => { if (alive) void recoverRemoteInbound() }, 5500)
   setTimeout(() => { void backfillProjects() }, 3000)
@@ -1038,15 +1045,17 @@ export function apply(ctx, rawConfig) {
       if (item === null || typeof item !== 'object') continue
       const prompt = typeof item.prompt === 'string' ? item.prompt.trim() : ''
       if (prompt === '') continue
-      const status = item.status === 'active' || item.status === 'done' ? item.status : 'pending'
+      const status = item.status === 'active' || item.status === 'done' || item.status === 'failed' ? item.status : 'pending'
       stages.push({
         id: typeof item.id === 'string' ? item.id : `st-${randomUUID().slice(0, 8)}`,
         title: typeof item.title === 'string' ? item.title : '',
         prompt,
         acceptance: typeof item.acceptance === 'string' ? item.acceptance : '',
         status,
+        verdict: item.verdict === 'passed' || item.verdict === 'rejected' ? item.verdict : null,
+        verdictNote: typeof item.verdictNote === 'string' ? item.verdictNote : '',
+        completedAt: Number.isFinite(item.completedAt) ? item.completedAt : null,
         ...(typeof item.startedAt === 'number' ? { startedAt: item.startedAt } : {}),
-        ...(typeof item.completedAt === 'number' ? { completedAt: item.completedAt } : {}),
         ...(typeof item.summary === 'string' ? { summary: item.summary } : {}),
       })
     }
@@ -1582,6 +1591,77 @@ export function apply(ctx, rawConfig) {
     return typeof fetch === 'function'
   }
 
+  function relayRecentlyActive() {
+    return remoteLastPollAt > 0 && Date.now() - remoteLastPollAt <= RELAY_CONNECTED_WINDOW_MS
+  }
+
+  /** Broadcast this device's registered aliases to the paired peer (best effort). */
+  async function sendPairPresence() {
+    if (!alive || pairState === null || !relayConfigured()) return
+    const aliases = [...remoteAliases.values()].map((record) => record.alias).slice(0, 50)
+    try {
+      await sendRemote('*', 'presence', { device: cfg.deviceName, aliases, at: Date.now() })
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: sending pair presence failed: ${String(error)}`)
+    }
+  }
+
+  /** Remember one peer heartbeat; aliases are merged into the paired worker view. */
+  async function handleRemotePresence(message) {
+    if (message.from === cfg.deviceName) return
+    const payload = message.payload ?? {}
+    const device = typeof payload.device === 'string' && payload.device !== '' ? payload.device : message.from
+    if (typeof device !== 'string' || device === '' || device === cfg.deviceName) return
+    const aliases = []
+    for (const item of Array.isArray(payload.aliases) ? payload.aliases.slice(0, 50) : []) {
+      const alias = typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.alias === 'string' ? item.alias : '')
+      const label = item !== null && typeof item === 'object' && typeof item.label === 'string' ? item.label : alias
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(alias)) continue
+      aliases.push({ alias, label: label || alias })
+    }
+    peerPresence.set(device, { device, aliases, lastSeenAt: Date.now() })
+  }
+
+  /** Local registered aliases + remote links + peer heartbeats, no filtering by link state. */
+  function pairWorkersView() {
+    const rows = new Map()
+    const self = cfg.deviceName
+    for (const record of remoteAliases.values()) {
+      rows.set(`local:${record.alias}`, { alias: record.alias, label: record.alias, device: self, online: true })
+    }
+    for (const link of links.values()) {
+      if (link.remote === undefined) continue
+      const key = `remote:${link.remote.device}:${link.remote.alias}`
+      const existing = rows.get(key)
+      if (existing !== undefined) {
+        if (link.label !== '') existing.label = link.label
+        continue
+      }
+      rows.set(key, {
+        alias: link.remote.alias,
+        label: link.label || link.remote.alias,
+        device: link.remote.device,
+        online: relayRecentlyActive(),
+      })
+    }
+    for (const presence of peerPresence.values()) {
+      const online = Date.now() - presence.lastSeenAt <= PAIR_PRESENCE_ONLINE_MS
+      for (const entry of presence.aliases) {
+        const key = `remote:${presence.device}:${entry.alias}`
+        const existing = rows.get(key)
+        if (existing !== undefined) {
+          existing.online = online
+          if (existing.label === '' || existing.label === existing.alias) existing.label = entry.label
+          continue
+        }
+        rows.set(key, { alias: entry.alias, label: entry.label, device: presence.device, online })
+      }
+    }
+    return [...rows.values()].sort((left, right) => (left.device === right.device
+      ? left.alias.localeCompare(right.alias)
+      : left.device.localeCompare(right.device)))
+  }
+
   /** Spawn hub.js with `--port 0` and parse the actual port from its stdout. */
   async function startEmbeddedHub(token, preferredPort = 0) {
     const child = spawn(process.execPath, [
@@ -1645,10 +1725,8 @@ export function apply(ctx, rawConfig) {
     return { child, port, instance }
   }
 
-  /** Kill the embedded hub if one is running. */
-  async function stopEmbeddedHub() {
-    const hub = pairHub
-    pairHub = null
+  /** Kill one embedded hub handle. */
+  async function stopHubHandle(hub) {
     if (hub === null) return
     const child = hub.child
     if (child.exitCode !== null) return
@@ -1674,6 +1752,13 @@ export function apply(ctx, rawConfig) {
         finish()
       }
     })
+  }
+
+  /** Kill the embedded hub if one is running. */
+  async function stopEmbeddedHub() {
+    const hub = pairHub
+    pairHub = null
+    await stopHubHandle(hub)
   }
 
   /** Stop both the embedded hub and the LAN discovery responder. */
@@ -1713,137 +1798,236 @@ export function apply(ctx, rawConfig) {
     return patch
   }
 
-  /** Generate a pair code, start the LAN hub/responder (or fall back to ntfy). */
-  async function pairCodeAction() {
-    const generated = encodePairCode()
-    const derived = derivePairConfig(generated.code)
-    const createdAt = Date.now()
+  /** Commit a code/rotate as an ntfy-only host (used when no previous host exists). */
+  async function commitPairNtfyFallback(generated, derived, createdAt, warning) {
     await stopPairInfrastructure()
-    let transport = 'lan'
-    let warning = ''
-    let hub = null
-    let responder = null
-    try {
-      hub = await startEmbeddedHub(derived.token, 0)
-      pairHub = hub
-      responder = await startPairResponder(generated.code, {
-        udpPort: cfg.pairUdpPort,
-        httpPort: hub.port,
-        instance: hub.instance,
-        deviceName: cfg.deviceName,
-        ip: localIPv4(),
-      })
-      pairResponder = responder
-    } catch (error) {
-      warning = `内嵌 hub / 局域网发现启动失败，已回退 ntfy：${error instanceof Error ? error.message : String(error)}`
-      ctx.logger.warn(`collab-pair: ${warning}`)
-      await stopPairInfrastructure()
-      transport = 'ntfy'
-    }
     pairState = {
       role: 'host',
       id: derived.id,
       code: generated.code,
-      transport,
+      transport: 'ntfy',
       peer: null,
-      httpPort: transport === 'lan' && hub !== null ? hub.port : null,
-      instance: transport === 'lan' && hub !== null ? hub.instance : '',
+      httpPort: null,
+      instance: '',
       createdAt,
     }
-    // Persist before touching config: a config edit may reload the plugin.
     await persistPairState()
-    if (transport === 'lan') {
-      await applyPairRelayConfig({ mode: 'hub', hubUrl: `http://127.0.0.1:${hub.port}`, room: derived.room, token: derived.token })
-    } else {
-      await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
-    }
+    await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
+    void sendPairPresence()
     return {
       ok: true,
       code: generated.code,
       address: `${localIPv4()}:${cfg.pairUdpPort}`,
-      httpPort: pairState.httpPort,
+      httpPort: null,
       deviceName: cfg.deviceName,
       createdAt: new Date(createdAt).toISOString(),
-      ...(transport === 'lan' ? {} : { transport, warning }),
+      transport: 'ntfy',
+      warning,
+    }
+  }
+
+  /**
+   * Generate/rotate a pair code. The new hub is brought up before the old one
+   * is stopped, so clients never observe a dead HTTP port. On failure with an
+   * existing host, the old hub/responder are kept and an error is returned.
+   */
+  async function pairCodeAction() {
+    const generated = encodePairCode()
+    const derived = derivePairConfig(generated.code)
+    const createdAt = Date.now()
+    const previousState = pairState
+    const previousHub = pairHub
+    const previousResponder = pairResponder
+    const hadHost = previousHub !== null || previousResponder !== null
+    let newHub = null
+    let newResponder = null
+
+    try {
+      newHub = await startEmbeddedHub(derived.token, 0)
+    } catch (error) {
+      const detail = `内嵌 hub 启动失败：${error instanceof Error ? error.message : String(error)}`
+      if (hadHost) {
+        ctx.logger.warn(`collab-pair: keeping the previous pair host: ${detail}`)
+        return { ok: false, state: 'failed', reason: 'hub-start-failed', detail }
+      }
+      ctx.logger.warn(`collab-pair: ${detail}；回退 ntfy`)
+      return await commitPairNtfyFallback(generated, derived, createdAt, detail)
+    }
+
+    let oldResponderClosed = false
+    try {
+      if (previousResponder !== null) {
+        await previousResponder.close()
+        oldResponderClosed = true
+      }
+      newResponder = await startPairResponder(generated.code, {
+        udpPort: cfg.pairUdpPort,
+        httpPort: newHub.port,
+        instance: newHub.instance,
+        deviceName: cfg.deviceName,
+        ip: localIPv4(),
+      })
+    } catch (error) {
+      const detail = `局域网发现 responder 启动失败：${error instanceof Error ? error.message : String(error)}`
+      await stopHubHandle(newHub)
+      if (oldResponderClosed && previousState?.role === 'host' && previousHub !== null) {
+        try {
+          pairResponder = await startPairResponder(previousState.code, {
+            udpPort: cfg.pairUdpPort,
+            httpPort: previousHub.port,
+            instance: previousHub.instance,
+            deviceName: cfg.deviceName,
+            ip: localIPv4(),
+          })
+        } catch (restoreError) {
+          pairResponder = null
+          ctx.logger.warn(`collab-pair: restoring the previous pair responder failed: ${String(restoreError)}`)
+        }
+      }
+      if (hadHost) {
+        ctx.logger.warn(`collab-pair: rotate failed; previous pair host kept: ${detail}`)
+        return { ok: false, state: 'failed', reason: 'responder-start-failed', detail }
+      }
+      ctx.logger.warn(`collab-pair: ${detail}；回退 ntfy`)
+      return await commitPairNtfyFallback(generated, derived, createdAt, detail)
+    }
+
+    // Both new endpoints are ready; only now take the old hub down.
+    if (previousHub !== null) await stopHubHandle(previousHub)
+    pairHub = newHub
+    pairResponder = newResponder
+    pairState = {
+      role: 'host',
+      id: derived.id,
+      code: generated.code,
+      transport: 'lan',
+      peer: null,
+      httpPort: newHub.port,
+      instance: newHub.instance,
+      createdAt,
+    }
+    // Persist before touching config: a config edit may reload the plugin.
+    await persistPairState()
+    await applyPairRelayConfig({ mode: 'hub', hubUrl: `http://127.0.0.1:${newHub.port}`, room: derived.room, token: derived.token })
+    void sendPairPresence()
+    return {
+      ok: true,
+      code: generated.code,
+      address: `${localIPv4()}:${cfg.pairUdpPort}`,
+      httpPort: newHub.port,
+      deviceName: cfg.deviceName,
+      createdAt: new Date(createdAt).toISOString(),
     }
   }
 
   /** Discover the generating peer and adopt its hub, or fall back to ntfy. */
-  async function pairJoinAction(codeText) {
+  async function pairJoinAction(codeText, transportMode = 'auto') {
+    const mode = transportMode === 'lan' || transportMode === 'ntfy' || transportMode === 'auto' ? transportMode : ''
+    if (mode === '') {
+      return { ok: false, state: 'failed', reason: 'bad-code', detail: 'transport 必须是 auto | lan | ntfy。' }
+    }
     let derived
     try {
       derived = derivePairConfig(codeText)
     } catch (error) {
       return { ok: false, state: 'failed', reason: 'bad-code', detail: error instanceof Error ? error.message : String(error) }
     }
-    const discovered = await discoverPeer(codeText, {
-      timeoutMs: PAIR_DISCOVER_TIMEOUT_MS,
-      udpPort: cfg.pairUdpPort,
-    })
-    if (discovered.ok) {
-      const hubUrl = `http://${discovered.peer.address}:${discovered.peer.port}`
-      try {
-        const response = await fetch(`${hubUrl}/v1/head?room=${encodeURIComponent(derived.room)}`, {
-          headers: { authorization: `Bearer ${derived.token}` },
-          signal: AbortSignal.timeout(5000),
-        })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      } catch (error) {
+    let discovered
+    let fallbackReason
+    if (mode !== 'ntfy') {
+      discovered = await discoverPeer(codeText, {
+        timeoutMs: PAIR_DISCOVER_TIMEOUT_MS,
+        udpPort: cfg.pairUdpPort,
+      })
+      if (discovered.ok) {
+        const hubUrl = `http://${discovered.peer.address}:${discovered.peer.port}`
+        let httpError = ''
+        try {
+          const response = await fetch(`${hubUrl}/v1/head?room=${encodeURIComponent(derived.room)}`, {
+            headers: { authorization: `Bearer ${derived.token}` },
+            signal: AbortSignal.timeout(5000),
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        } catch (error) {
+          httpError = `无法连接配对端 ${hubUrl}：${error instanceof Error ? error.message : String(error)}`
+        }
+        if (httpError === '') {
+          pairState = {
+            role: 'guest',
+            id: derived.id,
+            code: derived.code,
+            transport: 'lan',
+            peer: discovered.peer,
+            httpPort: discovered.peer.port,
+            instance: discovered.peer.instance,
+            createdAt: Date.now(),
+          }
+          await persistPairState()
+          await applyPairRelayConfig({ mode: 'hub', hubUrl, room: derived.room, token: derived.token })
+          void sendPairPresence()
+          return { ok: true, state: 'connected', peer: discovered.peer, room: derived.room, transport: 'lan' }
+        }
+        if (mode === 'lan') {
+          return { ok: false, state: 'failed', reason: 'http-error', detail: httpError }
+        }
+        // auto: a discovered but unusable hub falls through to the ntfy fallback.
+        fallbackReason = 'http-error'
+      } else if (mode === 'lan') {
         return {
           ok: false,
           state: 'failed',
-          reason: 'http-error',
-          detail: `无法连接配对端 ${hubUrl}：${error instanceof Error ? error.message : String(error)}`,
+          reason: 'not-found',
+          detail: `局域网没有找到这个配对码（${discovered.reason ?? 'timeout'}）。`,
         }
+      } else {
+        fallbackReason = discovered.reason ?? 'not-found'
       }
-      pairState = {
-        role: 'guest',
-        id: derived.id,
-        code: derived.code,
-        transport: 'lan',
-        peer: discovered.peer,
-        httpPort: discovered.peer.port,
-        instance: discovered.peer.instance,
-        createdAt: Date.now(),
-      }
-      await persistPairState()
-      await applyPairRelayConfig({ mode: 'hub', hubUrl, room: derived.room, token: derived.token })
-      return { ok: true, state: 'connected', peer: discovered.peer, room: derived.room, transport: 'lan' }
     }
-    if (pairNtfyAvailable()) {
-      pairState = {
-        role: 'guest',
-        id: derived.id,
-        code: derived.code,
-        transport: 'ntfy',
-        peer: null,
-        httpPort: null,
-        instance: '',
-        createdAt: Date.now(),
-      }
-      await persistPairState()
-      await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
+    if (!pairNtfyAvailable()) {
       return {
-        ok: true,
-        state: 'connected',
-        peer: null,
-        room: derived.room,
-        transport: 'ntfy',
-        ...(discovered.reason === undefined ? {} : { fallbackReason: discovered.reason }),
+        ok: false,
+        state: 'failed',
+        reason: mode === 'ntfy' ? 'no-transport' : 'not-found',
+        detail: 'ntfy 不可用，且局域网没有找到配对端。',
       }
     }
-    return { ok: false, state: 'failed', reason: discovered.reason === 'bad-code' ? 'bad-code' : 'timeout' }
+    pairState = {
+      role: 'guest',
+      id: derived.id,
+      code: derived.code,
+      transport: 'ntfy',
+      peer: null,
+      httpPort: null,
+      instance: '',
+      createdAt: Date.now(),
+    }
+    await persistPairState()
+    await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
+    void sendPairPresence()
+    return {
+      ok: true,
+      state: 'connected',
+      peer: null,
+      room: derived.room,
+      transport: 'ntfy',
+      ...(fallbackReason === undefined ? {} : { fallbackReason }),
+    }
   }
 
   function pairStatusAction() {
     const transport = pairState !== null
       ? pairState.transport
       : (cfg.relayMode === 'off' ? 'off' : (cfg.relayMode === 'hub' ? 'lan' : 'ntfy'))
+    const workers = pairWorkersView()
+    const peer = pairState?.peer === null || pairState?.peer === undefined
+      ? undefined
+      : { ...pairState.peer, workers }
     return {
       ok: true,
       paired: pairState !== null,
       ...(pairState !== null && pairState.role === 'host' ? { code: pairState.code } : {}),
-      ...(pairState?.peer === null || pairState?.peer === undefined ? {} : { peer: pairState.peer }),
+      ...(peer === undefined ? {} : { peer }),
+      workers,
       transport,
       ntfyAvailable: pairNtfyAvailable(),
     }
@@ -1851,6 +2035,10 @@ export function apply(ctx, rawConfig) {
 
   /** Clear pairing config, stop the hub/responder, and persist the unpaired state. */
   async function pairUnpairAction() {
+    if (pairState === null) {
+      // Never wipe a manually configured hub/ntfy relay through /collab pair.
+      return { ok: true, state: 'unpaired', message: '当前没有配对记录；手动中继配置保持不变。' }
+    }
     await stopPairInfrastructure()
     pairState = null
     await persistPairState()
@@ -1899,6 +2087,7 @@ export function apply(ctx, rawConfig) {
       if (cfg.hubUrl !== expectedUrl) {
         await applyPairRelayConfig({ mode: 'hub', hubUrl: expectedUrl, room: derived.room, token: derived.token })
       }
+      void sendPairPresence()
     } catch (error) {
       ctx.logger.warn(`collab-pair: restoring the embedded hub failed: ${String(error)}`)
     }
@@ -2434,6 +2623,7 @@ export function apply(ctx, rawConfig) {
     else if (message.type === 'report') await handleRemoteReport(message)
     else if (message.type === 'done') await handleRemoteDone(message)
     else if (message.type === 'error') await handleRemoteError(message)
+    else if (message.type === 'presence') await handleRemotePresence(message)
   }
 
   /** Worker side: a manager dispatched a round to one local alias. */
@@ -4016,6 +4206,7 @@ export function apply(ctx, rawConfig) {
           const record = { alias, session: sessionId, updatedAt: Date.now() }
           remoteAliases.set(alias, record)
           await persistAlias(record)
+          if (pairState !== null) void sendPairPresence()
           return {
             ok: true,
             action: 'alias',
@@ -4045,6 +4236,7 @@ export function apply(ctx, rawConfig) {
           if (alias === '') throw new CollabError('alias 不能为空。')
           const existed = remoteAliases.delete(alias)
           if (existed) await deleteAliasRecord(alias)
+          if (existed && pairState !== null) void sendPairPresence()
           return { ok: true, action: 'remove-alias', alias, removed: existed }
         }
         if (action === 'link') {
@@ -4394,16 +4586,18 @@ export function apply(ctx, rawConfig) {
     toolExecutors.stage = register({
       name: 'collab_stage',
       description:
-        '（项目经理）阶段队列：人可以先写好多个大阶段的提示词。action=add 添加阶段，list 查看，start 开始第一个待开始阶段，complete 完成当前阶段并自动派发下一阶段，remove 删除待开始阶段。',
+        '（项目经理）阶段队列：人可以先写好多个大阶段的提示词。action=add 添加阶段，list 查看，start 开始第一个待开始阶段，complete 完成当前阶段（verdict=passed/rejected，缺省 passed）并按通过情况派发下一阶段，retry 重新派发失败的阶段，remove 删除待开始阶段。',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['add', 'list', 'start', 'complete', 'remove', 'clear'], description: '要执行的操作。' },
+          action: { type: 'string', enum: ['add', 'list', 'start', 'complete', 'retry', 'remove', 'clear'], description: '要执行的操作。' },
           worker: { type: 'string', description: '可选：目标员工（sessionId、标题或别名）。只有一个员工时可省略。' },
           prompt: { type: 'string', description: 'add：该阶段要派发的提示词/任务。' },
           acceptance: { type: 'string', description: 'add：该阶段的验收标准。' },
           title: { type: 'string', description: 'add：阶段标题，便于人查看。' },
           summary: { type: 'string', description: 'complete：本阶段总结（可选）。' },
+          verdict: { type: 'string', enum: ['passed', 'rejected'], description: 'complete：验收结论，缺省 passed。' },
+          note: { type: 'string', description: 'complete：验收备注/驳回原因。' },
           index: { type: 'number', description: 'remove：要删除的待开始阶段序号（从 1 开始）。' },
         },
         required: ['action'],
@@ -4420,6 +4614,9 @@ export function apply(ctx, rawConfig) {
           status: stage.status,
           acceptance: stage.acceptance || '',
           summary: stage.summary ?? '',
+          verdict: stage.verdict === 'passed' || stage.verdict === 'rejected' ? stage.verdict : null,
+          verdictNote: typeof stage.verdictNote === 'string' ? stage.verdictNote : '',
+          completedAt: Number.isFinite(stage.completedAt) ? stage.completedAt : null,
           prompt: clip(stage.prompt, 400),
         }))
         if (action === 'add') {
@@ -4431,6 +4628,9 @@ export function apply(ctx, rawConfig) {
             prompt,
             acceptance: typeof args?.acceptance === 'string' ? args.acceptance.trim() : '',
             status: 'pending',
+            verdict: null,
+            verdictNote: '',
+            completedAt: null,
           }
           link.stages.push(stage)
           link.updatedAt = Date.now()
@@ -4462,6 +4662,52 @@ export function apply(ctx, rawConfig) {
           await persist(link)
           return { ok: true, action: 'clear', stages: view() }
         }
+        async function startStage(stage, actionName) {
+          stage.status = 'active'
+          stage.startedAt = Date.now()
+          stage.completedAt = null
+          stage.verdict = null
+          stage.verdictNote = ''
+          stage.summary = ''
+          link.updatedAt = Date.now()
+          await persist(link)
+          try {
+            const receipt = await dispatchRound(link, stage.prompt, stage.acceptance, exec.signal, false)
+            return {
+              ok: true,
+              action: actionName,
+              done: actionName === 'complete',
+              stage: { id: stage.id, title: stage.title, index: link.stages.indexOf(stage) + 1 },
+              round: receipt.round,
+              stages: view(),
+              message: `已开始阶段「${stage.title || stage.id}」，第 ${receipt.round} 轮任务已派发。`,
+            }
+          } catch (error) {
+            stage.status = 'failed'
+            stage.completedAt = Date.now()
+            stage.verdictNote = clip(deliveryFailure(error), 500)
+            await persist(link)
+            throw error
+          }
+        }
+        if (action === 'retry') {
+          if (link.pending !== null) {
+            throw new CollabError(`仍在等待该员工第 ${link.pending.round} 轮回报，等回报后再推进阶段。`)
+          }
+          if (link.stages.some((stage) => stage.status === 'active')) {
+            throw new CollabError('已有进行中的阶段；请先 complete 或等它结束，再 retry 失败阶段。')
+          }
+          const failed = link.stages.find((stage) => stage.status === 'failed')
+          if (failed === undefined) throw new CollabError('没有可重试的阶段（只有 status=failed 的阶段可以 retry）。')
+          failed.status = 'pending'
+          failed.verdict = null
+          failed.verdictNote = ''
+          failed.completedAt = null
+          delete failed.startedAt
+          link.updatedAt = Date.now()
+          await persist(link)
+          return await startStage(failed, 'retry')
+        }
         if (action === 'start' || action === 'complete') {
           if (link.pending !== null) {
             throw new CollabError(`仍在等待该员工第 ${link.pending.round} 轮回报，等回报后再推进阶段。`)
@@ -4470,15 +4716,35 @@ export function apply(ctx, rawConfig) {
           if (action === 'complete') {
             const active = link.stages.find((stage) => stage.status === 'active')
             if (active === undefined) throw new CollabError('当前没有进行中的阶段；用 action=start 开始第一个阶段。')
-            active.status = 'done'
+            const verdict = args?.verdict === undefined ? 'passed' : args.verdict
+            if (verdict !== 'passed' && verdict !== 'rejected') {
+              throw new CollabError('verdict 必须是 passed 或 rejected。')
+            }
+            active.verdict = verdict
+            active.verdictNote = typeof args?.note === 'string' ? clip(args.note.trim(), 2000) : ''
             active.completedAt = Date.now()
             active.summary = typeof args?.summary === 'string' ? clip(args.summary.trim(), 2000) : ''
+            if (verdict === 'rejected') {
+              active.status = 'failed'
+              link.updatedAt = Date.now()
+              await persist(link)
+              return {
+                ok: true,
+                action: 'complete',
+                done: true,
+                verdict: 'rejected',
+                next: null,
+                stages: view(),
+                message: '阶段未通过验收（rejected）；可用 action=retry 重新派发。',
+              }
+            }
+            active.status = 'done'
             await persist(link)
             next = link.stages.find((stage) => stage.status === 'pending')
             if (next === undefined) {
               link.updatedAt = Date.now()
               await persist(link)
-              return { ok: true, action: 'complete', done: true, next: null, stages: view(), message: '当前阶段已完成，队列里没有下一阶段。' }
+              return { ok: true, action: 'complete', done: true, verdict: 'passed', next: null, stages: view(), message: '当前阶段已完成，队列里没有下一阶段。' }
             }
           } else {
             if (link.stages.some((stage) => stage.status === 'active')) {
@@ -4487,30 +4753,9 @@ export function apply(ctx, rawConfig) {
             next = link.stages.find((stage) => stage.status === 'pending')
             if (next === undefined) throw new CollabError('队列里没有待开始的阶段。')
           }
-          next.status = 'active'
-          next.startedAt = Date.now()
-          delete next.completedAt
-          link.updatedAt = Date.now()
-          await persist(link)
-          try {
-            const receipt = await dispatchRound(link, next.prompt, next.acceptance, exec.signal, false)
-            return {
-              ok: true,
-              action,
-              done: action === 'complete',
-              stage: { id: next.id, title: next.title, index: link.stages.indexOf(next) + 1 },
-              round: receipt.round,
-              stages: view(),
-              message: `已开始阶段「${next.title || next.id}」，第 ${receipt.round} 轮任务已派发。`,
-            }
-          } catch (error) {
-            next.status = 'pending'
-            delete next.startedAt
-            await persist(link)
-            throw error
-          }
+          return await startStage(next, action)
         }
-        throw new CollabError('action 必须是 add | list | start | complete | remove | clear。')
+        throw new CollabError('action 必须是 add | list | start | complete | retry | remove | clear。')
       },
       when: ({ agent }) => managerHasWork(agent.id),
     })
@@ -4875,7 +5120,8 @@ export function apply(ctx, rawConfig) {
               if (code.trim() === '') {
                 return { kind: 'success', text: JSON.stringify({ ok: false, state: 'failed', reason: 'bad-code' }) }
               }
-              return { kind: 'success', text: JSON.stringify(await pairJoinAction(code)) }
+              const transport = typeof args?.transport === 'string' ? args.transport : 'auto'
+              return { kind: 'success', text: JSON.stringify(await pairJoinAction(code, transport)) }
             }
             if (sub === 'status') return { kind: 'success', text: JSON.stringify(pairStatusAction()) }
             if (sub === 'unpair') return { kind: 'success', text: JSON.stringify(await pairUnpairAction()) }

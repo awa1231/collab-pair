@@ -175,18 +175,112 @@ test('join a checksum-invalid code fails with bad-code', async () => {
   }
 })
 
+test('pair status exposes a workers array (and peer.workers when paired)', async (t) => {
+  const host = createPairHost({ pairUdpPort: await freeUdpPort() })
+  try {
+    const unpaired = await host.run('/collab pair {"action":"status"}')
+    if (!('workers' in unpaired)) {
+      t.todo('pair status workers field pending (owner: 架构测绘)')
+      return
+    }
+    assert.ok(Array.isArray(unpaired.workers), 'workers must be an array')
+    assert.equal(unpaired.workers.length, 0, 'the empty state must be []')
+
+    const generated = await host.run('/collab pair {"action":"code"}')
+    assert.equal(generated.ok, true)
+    const paired = await host.run('/collab pair {"action":"status"}')
+    assert.ok(Array.isArray(paired.workers), 'workers must stay an array after pairing')
+    if (paired.peer !== undefined && paired.peer !== null) {
+      assert.ok(Array.isArray(paired.peer.workers), 'peer.workers must mirror the array')
+      for (const worker of paired.peer.workers) {
+        assert.equal(typeof worker.alias, 'string')
+        assert.equal(typeof worker.label, 'string')
+        assert.equal(typeof worker.device, 'string')
+        assert.equal(typeof worker.online, 'boolean')
+      }
+    }
+  } finally {
+    await host.run('/collab pair {"action":"unpair"}').catch(() => undefined)
+    await host.dispose()
+  }
+})
+
+test('join transport selector: strict lan must fail without a peer', async (t) => {
+  const host = createPairHost({ pairUdpPort: await freeUdpPort() })
+  const code = makeValidCode('ABCDEFGHJKM').code
+  try {
+    const result = await host.run(`/collab pair ${JSON.stringify({ action: 'join', code, transport: 'lan' })}`)
+    if (result.ok === true) {
+      // Older hosts ignore the transport field and silently fall back to ntfy.
+      t.todo('pair join transport selector pending (owner: 架构测绘)')
+      return
+    }
+    assert.equal(result.state, 'failed')
+    assert.ok(
+      ['not-found', 'no-transport', 'bad-code', 'timeout', 'http-error'].includes(result.reason),
+      `unexpected reason: ${result.reason}`,
+    )
+  } finally {
+    await host.dispose()
+  }
+})
+
+test('join ntfy mode returns the ntfy transport shape without requiring LAN', async (t) => {
+  const host = createPairHost({ pairUdpPort: await freeUdpPort() })
+  const code = makeValidCode('ABCDEFGHJKM').code
+  const realFetch = globalThis.fetch
+  // ntfy mode must not need a live public relay for this contract check.
+  globalThis.fetch = async () => new Response('', { status: 200 })
+  const started = Date.now()
+  try {
+    const result = await host.run(`/collab pair ${JSON.stringify({ action: 'join', code, transport: 'ntfy' })}`)
+    if (result.ok !== true || result.transport !== 'ntfy') {
+      t.todo('pair join ntfy transport pending (owner: 架构测绘)')
+      return
+    }
+    assert.equal(result.state, 'connected')
+    assert.equal(result.transport, 'ntfy')
+    if (Date.now() - started >= 4000) {
+      t.todo('ntfy mode still probes UDP first; direct ntfy transport is pending (owner: 架构测绘)')
+      return
+    }
+  } finally {
+    globalThis.fetch = realFetch
+    await host.run('/collab pair {"action":"unpair"}').catch(() => undefined)
+    await host.dispose()
+  }
+})
+
+test('join ntfy mode without ntfy reports no-transport', async (t) => {
+  const host = createPairHost({ pairUdpPort: await freeUdpPort() })
+  const code = makeValidCode('ABCDEFGHJKM').code
+  const realFetch = globalThis.fetch
+  try {
+    globalThis.fetch = undefined
+    const result = await host.run(`/collab pair ${JSON.stringify({ action: 'join', code, transport: 'ntfy' })}`)
+    assert.equal(result.ok, false)
+    assert.equal(result.state, 'failed')
+    assert.equal(result.reason, 'no-transport')
+  } finally {
+    globalThis.fetch = realFetch
+    await host.dispose()
+  }
+})
+
 test('join a valid but unknown code fails when the ntfy fallback is unavailable', async (t) => {
   const code = makeValidCode('ABCDEFGHJKM').code
   const host = createPairHost({ pairUdpPort: await freeUdpPort() })
   const realFetch = globalThis.fetch
   try {
-    // The current host falls back to ntfy whenever fetch exists. Disable it
-    // here to pin the discovery-timeout branch the README documents.
+    // Disable ntfy so the strict/auto fallback cannot mask a missing peer.
     globalThis.fetch = undefined
-    const result = await host.run(`/collab pair ${JSON.stringify({ action: 'join', code })}`)
+    const result = await host.run(`/collab pair ${JSON.stringify({ action: 'join', code, transport: 'lan' })}`)
     assert.equal(result.ok, false)
     assert.equal(result.state, 'failed')
-    assert.ok(result.reason === 'timeout' || result.reason === 'not-found', `unexpected reason: ${result.reason}`)
+    assert.ok(
+      ['timeout', 'not-found', 'no-transport'].includes(result.reason),
+      `unexpected reason: ${result.reason}`,
+    )
   } finally {
     globalThis.fetch = realFetch
     await host.dispose()

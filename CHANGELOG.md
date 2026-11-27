@@ -1,24 +1,25 @@
 # Changelog
 
-## 1.8.0（进行中）
+## 1.8.0
 
-> 本段随 1.8.0 配对批次逐步补充；版本号在发版收尾时由 PM 定稿。
+> 2026-11-27 发布。重点：跨设备从「填 URL/room/token」压成一个配对码（局域网自动发现 + ntfy 兜底）、配对后对方员工自动可见、阶段支持通过/打回与失败重试、设置页默认收敛为 3 个控件的简洁视图。回滚点：v1.7.0 tag 与 `dist/releases/dsh-collab-pair-1.7.0.tgz`。
 
 ### 配对与连接
 
 - 配对码：12 位 Crockford base32（无 I/L/O/U）+ 末位校验，显示为 `XXXX-XXXX-XXXX`；解析容忍空格/连字符/大小写与 `0`/`O`、`1`/`I`/`L`、`U`/`V` 混淆。
 - 局域网自动发现：UDP 广播端口 **41234**，报文含 `magic` / `v` / `id` / `type` / `httpPort` / `ip` / `instance` / `deviceName`；生码方只回应 `id` 精确匹配的 query，同 IP 10 秒内最多 5 次。
 - 内嵌 hub：局域网模式由插件启动 `hub.js --port 0`（动态端口），不经第三方；跨网络回退 ntfy.sh（非端到端加密、有免费配额）。
-- 配对后远端员工自动可见：生码方的员工出现在入码方的远端员工列表，可直接关联、派发与回报。
+- 配对后远端员工自动可见：生码方的员工出现在入码方的远端员工列表；`pair status` 返回 `workers`（并在 `peer.workers` 镜像）为 `[{alias,label,device,online}]`，空态为 `[]`，可直接关联/解除、派发与回报。
+- 传输选择：`pair join` 支持 `transport: "auto" | "lan" | "ntfy"`；`auto` 先局域网再回退 ntfy，`lan` 不静默回退，`ntfy` 跳过 UDP；失败原因新增 `no-transport`。
 - 员工会话状态条（进行中）：员工会话顶部显示经理标题、当前轮次、上次回报时间。
 
 ### 阶段
 
-- 阶段验收结论与失败重试（进行中）：`complete` 可携带通过/打回结论与原因，failed 阶段可「重试本阶段」。
+- 阶段验收结论与失败重试（进行中）：stage 视图新增 `verdict: "passed" | "rejected" | null`、`verdictNote`、`completedAt`，status 允许 `failed`；`/collab stage complete` 可带 `verdict` + `note`，打回/失败阶段可用 `retry` 重试并重新派发，非 failed 阶段调 retry 会报错。
 
 ### 工程
 
-- 新增 `test/pair.test.mjs`（编解码/派生稳定性/命令契约）与 `test/pair-integration.test.mjs`（真 hub + 两个 fake ctx 的 join/dispatch/report，CI 无 UDP 时优雅 skip）。
+- 新增 `test/pair.test.mjs`（编解码/派生稳定性/命令契约/workers/transport 契约）与 `test/pair-integration.test.mjs`（真 hub + 两个 fake ctx 的 join/dispatch/report，CI 无 UDP 时优雅 skip）；新增 stage 契约/失败重试测试。
 - README 新增中英「配对码 / Pairing code」章节；手动 hub 配置标注为高级路径。
 
 ## 1.7.0

@@ -103,6 +103,16 @@ test('two fake ctx hosts: A generates a code, B joins, then dispatch/report', as
     const status = await hostB.run('/collab pair {"action":"status"}')
     assert.equal(status.paired, true)
     assert.equal(status.transport, 'lan')
+    assert.ok(Array.isArray(status.workers), 'status.workers must be an array')
+    if (status.peer !== null && status.peer !== undefined) {
+      assert.ok(Array.isArray(status.peer.workers), 'peer.workers must mirror the worker list')
+      for (const worker of status.peer.workers) {
+        assert.equal(typeof worker.alias, 'string')
+        assert.equal(typeof worker.label, 'string')
+        assert.equal(typeof worker.device, 'string')
+        assert.equal(typeof worker.online, 'boolean')
+      }
+    }
 
     const derived = derivePairConfig(generated.code)
     const base = `http://127.0.0.1:${generated.httpPort}`
@@ -121,8 +131,8 @@ test('two fake ctx hosts: A generates a code, B joins, then dispatch/report', as
     )
     assert.equal(poll.status, 200)
     const polled = await poll.json()
-    assert.equal(polled.messages.length, 1)
-    assert.equal(polled.messages[0].type, 'dispatch')
+    const dispatches = polled.messages.filter((message) => message.type === 'dispatch')
+    assert.equal(dispatches.length, 1)
 
     const report = await fetch(`${base}/v1/send`, {
       method: 'POST',
@@ -136,8 +146,8 @@ test('two fake ctx hosts: A generates a code, B joins, then dispatch/report', as
       { headers },
     )
     const managerBody = await managerPoll.json()
-    assert.equal(managerBody.messages.length, 1)
-    assert.equal(managerBody.messages[0].type, 'report')
+    const reports = managerBody.messages.filter((message) => message.type === 'report')
+    assert.equal(reports.length, 1)
   } finally {
     await hostA.run('/collab pair {"action":"unpair"}').catch(() => undefined)
     await hostB.run('/collab pair {"action":"unpair"}').catch(() => undefined)
