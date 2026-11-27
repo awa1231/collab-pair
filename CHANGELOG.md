@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.8.0（进行中）
+
+> 本段随 1.8.0 配对批次逐步补充；版本号在发版收尾时由 PM 定稿。
+
+### 配对与连接
+
+- 配对码：12 位 Crockford base32（无 I/L/O/U）+ 末位校验，显示为 `XXXX-XXXX-XXXX`；解析容忍空格/连字符/大小写与 `0`/`O`、`1`/`I`/`L`、`U`/`V` 混淆。
+- 局域网自动发现：UDP 广播端口 **41234**，报文含 `magic` / `v` / `id` / `type` / `httpPort` / `ip` / `instance` / `deviceName`；生码方只回应 `id` 精确匹配的 query，同 IP 10 秒内最多 5 次。
+- 内嵌 hub：局域网模式由插件启动 `hub.js --port 0`（动态端口），不经第三方；跨网络回退 ntfy.sh（非端到端加密、有免费配额）。
+- 配对后远端员工自动可见：生码方的员工出现在入码方的远端员工列表，可直接关联、派发与回报。
+- 员工会话状态条（进行中）：员工会话顶部显示经理标题、当前轮次、上次回报时间。
+
+### 阶段
+
+- 阶段验收结论与失败重试（进行中）：`complete` 可携带通过/打回结论与原因，failed 阶段可「重试本阶段」。
+
+### 工程
+
+- 新增 `test/pair.test.mjs`（编解码/派生稳定性/命令契约）与 `test/pair-integration.test.mjs`（真 hub + 两个 fake ctx 的 join/dispatch/report，CI 无 UDP 时优雅 skip）。
+- README 新增中英「配对码 / Pairing code」章节；手动 hub 配置标注为高级路径。
+
 ## 1.7.0
 
 > 2026-11-27 发布。重点：送达不再静默丢（hub epoch 重对齐 + 本地/远端/汇总三级持久 outbox）、界面状态可信（时间戳/过期提示/门控/可观测中继）、工程底座补齐（32 用例、CI、版本单一来源、一键 preflight）。回滚点：v1.6.0 tag 与 `dist/releases/dsh-collab-pair-1.6.0.tgz`。

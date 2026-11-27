@@ -82,6 +82,27 @@ Set `autoNudge: false` to disable reminders.
 
 DSH is local-first: the signed-in account identifies devices but does not relay messages between them, so the plugin ships a tiny relay hub and connects **out** to it. That works across networks with a tunnel, and no inbound port is needed on worker devices.
 
+### Pairing code (1.8, recommended)
+
+1. On device A, in the manager conversation: `/collab pair code` → a 12-character code such as `K7M2-9QX4-3F` (three groups; the last character is a checksum).
+2. On device B, in the conversation that should reach A: `/collab pair join {"code":"K7M2-9QX4-3F"}`. Input tolerates spaces, hyphens, case, and `0`/`O`, `1`/`I`/`L`, `U`/`V` mix-ups.
+3. A's workers now appear in B's remote-worker list; link one, then dispatch/report works exactly like a local worker (including stage queue).
+
+- **LAN first:** the hub is embedded and discovered by UDP broadcast on port **41234**; both devices must be on the same layer-2 network. The OS firewall may ask for permission on first use — allow it. The embedded hub listens on a dynamic local port.
+- **Cross-network fallback:** ntfy.sh. Messages pass through a public server, are **not end-to-end encrypted**, and share the free quota (about 250 publishes/day/IP). The UI states this before enabling it.
+- **The code is the credential:** anyone holding it can join. `/collab pair rotate` generates a new code and invalidates the old one immediately; `/collab pair unpair` disconnects.
+- `/collab pair status` shows the current transport and peer. `join` failures carry a reason: `bad-code` (length/checksum), `not-found` (no matching device), `timeout` (discovery), `http-error` (the discovered hub rejected the request).
+- The manual hub setup below remains available as the **advanced** path (custom URL/token/room).
+
+| `join` reason | Meaning |
+| --- | --- |
+| `bad-code` | malformed/length/checksum failure; check the 12 characters |
+| `not-found` | no device advertises this code on the current network/topic |
+| `timeout` | UDP discovery or the HTTP handshake did not complete in time |
+| `http-error` | the discovered hub returned an error (token/room mismatch, blocked port) |
+
+### Manual hub (advanced)
+
 Run the hub on one machine or a small VPS. The token is now **mandatory and explicit**: pass a random secret of at least 8 characters (or set `COLLAB_HUB_TOKEN`); missing, empty, `"true"` or a shorter token prints usage and exits non-zero. The hub listens on `127.0.0.1` by default, prints only the **SHA-256 fingerprint** of the token (never the token itself), and logs its `instance` / `protocol: 2` at startup.
 
 ```bash
@@ -225,6 +246,11 @@ The settings page uses it; it can also be typed manually:
 /collab project {"name":"…"}
 /collab create {"name":"前端","preset":"standard"}
 /collab remote {"action":"link","device":"laptop","worker":"frontend"}
+/collab pair code
+/collab pair join {"code":"K7M2-9QX4-3F"}
+/collab pair status
+/collab pair rotate
+/collab pair unpair
 /collab stage {"action":"add","title":"阶段一","prompt":"…"}
 /collab queue {"action":"add","title":"第一步","prompt":"…"}
 /collab relay {"action":"set","relayMode":"ntfy","hubRoom":"my-project","hubToken":"…"}
@@ -376,6 +402,27 @@ dsh plugin add dsh-collab-pair
 
 DSH 是本地优先的：登录账号只用来识别设备，并不会在设备之间转发消息。所以插件自带一个很小的中继 hub，各设备**向外连接**它。配合内网穿透即可跨网络使用，员工设备不需要开放入站端口。
 
+### 配对码（1.8，推荐）
+
+1. 设备 A，在项目经理对话里：`/collab pair code` → 显示 12 位配对码，例如 `K7M2-9QX4-3F`（分 3 组，末位是校验位）。
+2. 设备 B，在要访问 A 的对话里：`/collab pair join {"code":"K7M2-9QX4-3F"}`。输入容忍空格/连字符、大小写，以及 `0`/`O`、`1`/`I`/`L`、`U`/`V` 混淆。
+3. A 的员工会出现在 B 的远端员工列表；关联后派发/回报与本机员工无差别（阶段队列同样适用）。
+
+- **局域网优先**：hub 内嵌在插件里，通过 UDP 广播端口 **41234** 发现；两台设备需在同一二层网络。首次使用时系统防火墙可能弹窗，请允许；内嵌 hub 使用动态本地端口。
+- **跨网络回退**：ntfy.sh。消息经过公共服务器，**不是端到端加密**，且有免费配额（约 250 次发布/IP/天）；启用前界面会明确提示。
+- **码即密钥**：拿到码即可加入。`/collab pair rotate` 生成新码并立即使旧码失效；`/collab pair unpair` 断开配对。
+- `/collab pair status` 显示当前传输方式与对端。`join` 失败会返回原因：`bad-code`（长度/校验失败）、`not-found`（没有设备应答）、`timeout`（发现超时）、`http-error`（发现的 hub 拒绝请求）。
+- 下面的手动 hub 配置仍然保留，作为**高级**路径（自定义 URL/token/room）。
+
+| `join` 失败原因 | 含义 |
+| --- | --- |
+| `bad-code` | 格式/长度/校验位不通过，检查 12 位字符 |
+| `not-found` | 当前网络/主题上没有设备应答这个码 |
+| `timeout` | UDP 发现或 HTTP 握手超时 |
+| `http-error` | 发现的 hub 返回错误（token/room 不匹配、端口被拦等） |
+
+### 手动 hub（高级）
+
 在一台机器或小 VPS 上启动 hub。**token 现在必须显式提供且至少 8 个字符**（或设置 `COLLAB_HUB_TOKEN`）：缺失、空字符串、`"true"` 或短于 8 位都会打印 usage 并非零退出。默认只绑定 `127.0.0.1`；启动日志只打印 token 的 **SHA-256 指纹**（不再打印原文），并打印 `instance` / `protocol: 2`。
 
 ```bash
@@ -515,6 +562,11 @@ collab_dispatch({ worker: "前端", task: "…" })
 /collab project {"name":"…"}
 /collab create {"name":"前端","preset":"standard"}
 /collab remote {"action":"link","device":"laptop","worker":"frontend"}
+/collab pair code
+/collab pair join {"code":"K7M2-9QX4-3F"}
+/collab pair status
+/collab pair rotate
+/collab pair unpair
 /collab stage {"action":"add","title":"阶段一","prompt":"…"}
 /collab queue {"action":"add","title":"第一步","prompt":"…"}
 /collab relay {"action":"set","relayMode":"ntfy","hubRoom":"my-project","hubToken":"…"}
