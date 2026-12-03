@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.0
+
+> 2026-12-03 发布。新增**共享单个对话**：在设置页为任一对话生成链接，另一台设备用浏览器打开即可实时查看并可回话（view 只读 / write 可发送）。宿主内置 HTTP 服务（动态端口、LAN 出口地址自动探测）、`viewer.html` 单文件页面、事件环形缓冲（每分享 500 条，支持 since 增量与 20 秒长轮询）、令牌鉴权与 404 统一、30 次/分钟发送限流、TTL 到期自动清理、重启后分享仍有效。回滚点：v1.9.0（npm）。
+
+### 共享对话
+
+- `/collab share` 新增 `start` / `stop` / `list` / `status`；返回分享对象 `{id, token, url, mode, sessionId, title, expiresAt, port}`。
+- 新增单文件 `viewer.html`：`GET /s/:id?t=` 页面、`GET /s/:id/events?t=&since=` 增量（无新消息长轮询 ≤20 秒）、`POST /s/:id/send`（只读档 403；可写档注入并受 30 次/分钟限流）。
+- 事件 `{seq, at, role, text}`，每个分享保留最近 500 条；TTL 到期/停止/错 token/未知 id 均 404。
+- 新配置键：`sharePort`（默认 0 动态端口）、`shareTtlMinutes`（5–10080，默认 1440）、`shareMaxEvents`（50–5000，默认 500）。
+- 发布包新增 `viewer.html`，内容文件 11 + package.json = 12 条目；`check-pack` 与 sync 复制列表同步。
+
 ## 1.9.0
 
 > 2026-11-27 发布。针对 30 分钟 ntfy 稳定性 soak 暴露的限流问题：空闲轮询 2.5s → 10s（可配）、429 按 Retry-After 或指数退避（10/20/40/60s，封顶 120s）、限流窗口内跳过轮询与 presence、`relayStatus` 暴露 `rateLimitHits` / `rateLimitedUntil` / `pollIntervalMs`，界面显示「限流等待中」。回滚点：v1.8.2（npm）与 `dist/releases/dsh-collab-pair-1.8.2.tgz`。

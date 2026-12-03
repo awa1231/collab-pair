@@ -39,6 +39,7 @@ const PACKAGE_FILES = [
   'cordis.patch.yml',
   'locale/*.json',
   'icon.svg',
+  'viewer.html',
   'README.md',
   'LICENSE',
   'CHANGELOG.md',
@@ -78,6 +79,7 @@ function makeFixture() {
   writeSource('cordis.patch.yml', "- id: collab-pair\n  name: '@local/collab-pair'\n")
   writeSource('hub.js', '// fixture hub\n')
   writeSource('icon.svg', '<svg></svg>\n')
+  writeSource('viewer.html', '<!doctype html><title>viewer fixture</title>\n')
   writeSource('locale/en.json', '{}\n')
   writeSource('locale/zh.json', '{}\n')
   writeSource('README.md', '# Fixture\n')
@@ -126,7 +128,7 @@ test('sync copies the payload, rewrites ids and generates package.json', () => {
   try {
     const result = runSync(fixture)
     assert.equal(result.status, 0, combined(result))
-    for (const relativePath of ['index.js', 'client.js', 'hub.js', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'package.json']) {
+    for (const relativePath of ['index.js', 'client.js', 'hub.js', 'cordis.patch.yml', 'icon.svg', 'viewer.html', 'locale/en.json', 'locale/zh.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'package.json']) {
       assert.ok(existsSync(join(fixture.targetDir, relativePath)), `missing ${relativePath}`)
     }
 

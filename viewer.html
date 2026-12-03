@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>共享对话 · Shared conversation</title>
+<!--
+  Standalone viewer for one shared conversation. Single file, zero dependencies, no build step.
+
+  URL:  /s/<id>?t=<token>            (served with this file as the body)
+  GET   /s/<id>/events?t=&since=      long-poll; host returns
+        { ok, share: { mode: 'view'|'write', title, status }, events: [{ seq, at, role, text }], next }
+        (legacy payloads with a top-level mode/title/cursor and event ids are still accepted)
+  POST  /s/<id>/send  { "t": "<token>", "text": "..." }
+        returns { ok, queued } / 403 { ok:false, error:'read-only' }
+
+  Everything is rendered with textContent; no innerHTML with server data.
+  Read-only mode hides the composer (mode comes from share.mode;
+  until the first response arrives the page assumes read-only).
+-->
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column;
+    font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: Canvas; color: CanvasText;
+  }
+  header {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 10px 14px; border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, transparent);
+  }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .badge {
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: color-mix(in srgb, CanvasText 10%, transparent);
+  }
+  .badge.send { background: color-mix(in srgb, #2f9e44 22%, transparent); }
+  .status { font-size: 12px; opacity: .7; margin-left: auto; }
+  .status.offline { color: #d9480f; opacity: 1; }
+  main {
+    flex: 1; overflow-y: auto; padding: 14px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .row { display: flex; }
+  .row.user { justify-content: flex-end; }
+  .row.assistant { justify-content: flex-start; }
+  .row.tool { justify-content: flex-start; }
+  .bubble {
+    max-width: min(78%, 720px); padding: 7px 11px; border-radius: 12px;
+    white-space: pre-wrap; word-break: break-word;
+    background: color-mix(in srgb, CanvasText 8%, transparent);
+  }
+  .row.user .bubble { background: #2f6feb; color: #fff; }
+  .row.tool .bubble {
+    background: transparent; border-left: 3px solid color-mix(in srgb, CanvasText 24%, transparent);
+    border-radius: 4px; font-size: 12px; opacity: .75; padding: 2px 10px;
+  }
+  form {
+    display: flex; gap: 8px; padding: 10px 14px;
+    border-top: 1px solid color-mix(in srgb, CanvasText 14%, transparent);
+  }
+  textarea {
+    flex: 1; resize: none; min-height: 38px; max-height: 140px; padding: 9px 11px;
+    border-radius: 10px; border: 1px solid color-mix(in srgb, CanvasText 22%, transparent);
+    background: Canvas; color: CanvasText; font: inherit;
+  }
+  button {
+    padding: 0 16px; border-radius: 10px; border: 0; background: #2f6feb; color: #fff;
+    font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  footer { padding: 0 14px 10px; font-size: 12px; opacity: .7; }
+  footer:empty { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">共享对话</h1>
+  <span id="mode" class="badge read">只读</span>
+  <span id="status" class="status">连接中…</span>
+</header>
+<main id="list" aria-live="polite"></main>
+<form id="composer" hidden>
+  <textarea id="input" rows="1" placeholder="输入消息…"></textarea>
+  <button id="send" type="submit">发送</button>
+</form>
+<footer id="hint"></footer>
+<script>
+'use strict'
+(function () {
+  var BACKOFF_MS = [2000, 5000, 10000]
+  var zh = (navigator.language || '').toLowerCase().indexOf('zh') === 0
+  var TEXT = {
+    title: zh ? '共享对话' : 'Shared conversation',
+    read: zh ? '只读' : 'Read-only',
+    send: zh ? '可发送' : 'Can send',
+    connecting: zh ? '连接中…' : 'Connecting…',
+    connected: zh ? '已连接' : 'Connected',
+    offline: zh ? '连接中断，正在重试…' : 'Disconnected, retrying…',
+    expired: zh ? '链接已失效或没有权限' : 'This link is invalid or expired',
+    empty: zh ? '还没有消息。' : 'No messages yet.',
+    input: zh ? '输入消息…' : 'Type a message…',
+    sendButton: zh ? '发送' : 'Send',
+    sending: zh ? '发送中…' : 'Sending…',
+    sendFailed: zh ? '发送失败，请重试' : 'Send failed, try again',
+    readOnlyHint: zh ? '只读共享：可以查看，不能发送。' : 'Read-only share: you can read but not send.'
+  }
+
+  var listEl = document.getElementById('list')
+  var titleEl = document.getElementById('title')
+  var modeEl = document.getElementById('mode')
+  var statusEl = document.getElementById('status')
+  var composer = document.getElementById('composer')
+  var inputEl = document.getElementById('input')
+  var sendEl = document.getElementById('send')
+  var hintEl = document.getElementById('hint')
+
+  var match = /\/s\/([^/]+)\/?$/.exec(location.pathname)
+  var shareId = match ? decodeURIComponent(match[1]) : ''
+  var token = new URLSearchParams(location.search).get('t') || ''
+  var cursor = 0
+  var seen = new Set()
+  var stopped = false
+  var retries = 0
+  var canSend = false
+  var sending = false
+  var controller = null
+  var emptyShown = false
+
+  function setStatus(kind, text) {
+    statusEl.textContent = text
+    statusEl.className = kind === 'offline' ? 'status offline' : 'status'
+  }
+  function setMode(send) {
+    canSend = send === true
+    modeEl.textContent = canSend ? TEXT.send : TEXT.read
+    modeEl.className = 'badge ' + (canSend ? 'send' : 'read')
+    composer.hidden = !canSend
+    hintEl.textContent = canSend ? '' : TEXT.readOnlyHint
+  }
+  function clearEmpty() {
+    if (emptyShown && listEl.firstChild) {
+      listEl.removeChild(listEl.firstChild)
+      emptyShown = false
+    }
+  }
+  function showEmpty() {
+    if (listEl.childElementCount > 0) return
+    var row = document.createElement('div')
+    row.className = 'row tool'
+    var bubble = document.createElement('div')
+    bubble.className = 'bubble'
+    bubble.textContent = TEXT.empty
+    row.appendChild(bubble)
+    listEl.appendChild(row)
+    emptyShown = true
+  }
+  function roleOf(event) {
+    var role = String(event.role || event.kind || event.type || '').toLowerCase()
+    if (role === 'user' || role === 'assistant' || role === 'tool') return role
+    if (role === 'system') return 'tool'
+    return 'assistant'
+  }
+  function textOf(event) {
+    if (typeof event.text === 'string') return event.text
+    if (typeof event.content === 'string') return event.content
+    return ''
+  }
+  function appendEvent(event) {
+    if (event === null || typeof event !== 'object') return
+    // The host stamps events with seq; id is accepted for older payloads.
+    var seq = event.seq !== undefined ? event.seq : event.id
+    var id = typeof seq === 'string' ? seq : typeof seq === 'number' ? String(seq) : ''
+    if (id !== '') {
+      if (seen.has(id)) return
+      seen.add(id)
+    }
+    var text = textOf(event)
+    if (text === '') return
+    clearEmpty()
+    var role = roleOf(event)
+    var row = document.createElement('div')
+    row.className = 'row ' + role
+    var bubble = document.createElement('div')
+    bubble.className = 'bubble'
+    bubble.textContent = text
+    row.appendChild(bubble)
+    listEl.appendChild(row)
+    listEl.scrollTop = listEl.scrollHeight
+  }
+  function applyPayload(data) {
+    if (data === null || typeof data !== 'object') return
+    // { ok, share: { mode, title, status }, events: [{ seq, at, role, text }], next }
+    var shareMeta = data.share !== null && typeof data.share === 'object' ? data.share : null
+    var title = shareMeta !== null && typeof shareMeta.title === 'string' && shareMeta.title !== ''
+      ? shareMeta.title
+      : (typeof data.title === 'string' ? data.title : '')
+    if (title !== '') titleEl.textContent = title
+    if (shareMeta !== null && typeof shareMeta.mode === 'string') setMode(shareMeta.mode === 'write' || shareMeta.mode === 'send')
+    else if (typeof data.mode === 'string') setMode(data.mode === 'write' || data.mode === 'send')
+    else if (typeof data.canSend === 'boolean') setMode(data.canSend)
+    var events = Array.isArray(data.events) ? data.events : Array.isArray(data.messages) ? data.messages : []
+    for (var i = 0; i < events.length; i += 1) appendEvent(events[i])
+    var next = typeof data.next === 'number' && isFinite(data.next)
+      ? data.next
+      : typeof data.cursor === 'number' && isFinite(data.cursor) ? data.cursor : null
+    if (next !== null) cursor = next
+    if (listEl.childElementCount === 0) showEmpty()
+  }
+  function wait(ms) {
+    return new Promise(function (resolve) {
+      var timer = setTimeout(resolve, ms)
+      if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', function () { clearTimeout(timer) }, { once: true })
+      }
+    })
+  }
+  async function poll() {
+    if (!shareId || !token) {
+      setStatus('offline', TEXT.expired)
+      return
+    }
+    while (!stopped) {
+      controller = new AbortController()
+      try {
+        var url = '/s/' + encodeURIComponent(shareId) + '/events?t=' + encodeURIComponent(token) + '&since=' + encodeURIComponent(String(cursor))
+        var response = await fetch(url, { signal: controller.signal, headers: { accept: 'application/json' } })
+        if (response.status === 401 || response.status === 403 || response.status === 410) {
+          setStatus('offline', TEXT.expired)
+          return
+        }
+        if (!response.ok) throw new Error('HTTP ' + response.status)
+        var data = await response.json()
+        if (data !== null && typeof data === 'object' && data.ok === false) throw new Error(String(data.error || 'request failed'))
+        retries = 0
+        setStatus('online', TEXT.connected)
+        applyPayload(data)
+      } catch (error) {
+        if (stopped) return
+        setStatus('offline', TEXT.offline)
+        await wait(BACKOFF_MS[Math.min(retries, BACKOFF_MS.length - 1)])
+        retries += 1
+      }
+    }
+  }
+  composer.addEventListener('submit', async function (event) {
+    event.preventDefault()
+    if (!canSend || sending) return
+    var text = inputEl.value.trim()
+    if (text === '') return
+    sending = true
+    sendEl.disabled = true
+    hintEl.textContent = TEXT.sending
+    try {
+      var response = await fetch('/s/' + encodeURIComponent(shareId) + '/send?t=' + encodeURIComponent(token), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ t: token, text: text })
+      })
+      if (!response.ok) throw new Error('HTTP ' + response.status)
+      var data = await response.json().catch(function () { return null })
+      if (data !== null && typeof data === 'object' && data.ok === false) throw new Error(String(data.error || 'send failed'))
+      inputEl.value = ''
+      hintEl.textContent = canSend ? '' : TEXT.readOnlyHint
+      if (data !== null && typeof data === 'object' && data.event !== undefined) appendEvent(data.event)
+    } catch (error) {
+      hintEl.textContent = TEXT.sendFailed
+    } finally {
+      sending = false
+      sendEl.disabled = false
+    }
+  })
+  inputEl.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      composer.dispatchEvent(new Event('submit', { cancelable: true }))
+    }
+  })
+  window.addEventListener('pagehide', function () {
+    stopped = true
+    if (controller !== null) controller.abort()
+  })
+  setMode(false)
+  inputEl.placeholder = TEXT.input
+  sendEl.textContent = TEXT.sendButton
+  setStatus('offline', TEXT.connecting)
+  poll()
+})()
+</script>
+</body>
+</html>

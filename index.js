@@ -17,8 +17,10 @@
  * @module @local/collab-pair
  */
 import { spawn } from 'node:child_process'
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createSocket } from 'node:dgram'
+import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import { hostname, networkInterfaces } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
@@ -58,10 +60,16 @@ const NTFY_IDLE_POLL_MS = 10000
 const NTFY_BURST_POLL_MS = 2500
 const NTFY_BACKOFF_STEPS_MS = [10000, 20000, 40000, 60000, 120000]
 const NTFY_MAX_WAIT_MS = 120000
+const SHARE_TTL_MINUTES = 1440
+const SHARE_MAX_EVENTS = 500
+const SHARE_POLL_MS = 20000
+const SHARE_SEND_RATE_MAX = 30
+const SHARE_SEND_RATE_WINDOW_MS = 60000
+const SHARE_VIEWER_PATH = fileURLToPath(new URL('./viewer.html', import.meta.url))
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.9.0'
+const ENGINE = 'collab-pair/1.10.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
@@ -114,6 +122,9 @@ function resolveConfig(raw) {
     deviceName: deviceText(value.deviceName),
     pairUdpPort: clampInt(value.pairUdpPort, 1, 65535, PAIR_UDP_PORT),
     ntfyIdlePollMs: clampInt(value.ntfyIdlePollMs, 2000, 60000, NTFY_IDLE_POLL_MS),
+    sharePort: clampInt(value.sharePort, 0, 65535, 0),
+    shareTtlMinutes: clampInt(value.shareTtlMinutes, 5, 10080, SHARE_TTL_MINUTES),
+    shareMaxEvents: clampInt(value.shareMaxEvents, 50, 5000, SHARE_MAX_EVENTS),
     relayMode: value.relayMode === 'off' || value.relayMode === 'hub' || value.relayMode === 'ntfy'
       ? value.relayMode
       : (normalizeHubUrl(value.hubUrl) !== '' && typeof value.hubToken === 'string' && value.hubToken.trim() !== '' ? 'hub' : 'off'),
@@ -268,18 +279,144 @@ export function derivePairConfig(value) {
   return { id: decoded.id, code: decoded.code, room, token }
 }
 
-/** First non-internal IPv4 address, falling back to loopback. */
-function localIPv4() {
-  try {
-    for (const entries of Object.values(networkInterfaces())) {
-      for (const entry of entries ?? []) {
-        if (entry.family === 'IPv4' && entry.internal !== true && typeof entry.address === 'string') return entry.address
-      }
-    }
-  } catch {
-    // fall through
+const VIRTUAL_INTERFACE_RE = /vmware|virtualbox|hyper-?v|vethernet|tap|tun|loopback|docker|wsl|vmnet/i
+
+/** Strict IPv4 text (no port, no IPv6); empty string when invalid. */
+export function normalizeIPv4(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.trim()
+  const parts = text.split('.')
+  if (parts.length !== 4) return ''
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return ''
+    const number = Number(part)
+    if (number < 0 || number > 255) return ''
   }
-  return '127.0.0.1'
+  return text
+}
+
+export function isPrivateIPv4(address) {
+  const text = normalizeIPv4(address)
+  if (text === '') return false
+  const [a, b] = text.split('.').map(Number)
+  return a === 10
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+}
+
+/**
+ * Pure interface-list selection used when the outbound probe is unavailable.
+ * Virtual adapters are dropped first, then RFC1918 addresses win over public.
+ */
+export function selectLanIPv4(interfaces) {
+  if (interfaces === null || typeof interfaces !== 'object') return ''
+  let publicCandidate = ''
+  for (const [name, entries] of Object.entries(interfaces)) {
+    if (VIRTUAL_INTERFACE_RE.test(name)) continue
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (entry === null || typeof entry !== 'object') continue
+      if (entry.internal === true) continue
+      if (entry.family !== 'IPv4' && entry.family !== 4) continue
+      const address = normalizeIPv4(entry.address)
+      if (address === '') continue
+      if (address.startsWith('127.') || address.startsWith('169.254.')) continue
+      if (isPrivateIPv4(address)) return address
+      if (publicCandidate === '') publicCandidate = address
+    }
+  }
+  return publicCandidate
+}
+
+let cachedLanIPv4 = ''
+let lanProbePromise = null
+
+/** UDP connect to port 53 only asks the OS for its default-route local address. */
+export function probeOutboundIPv4(timeoutMs = 800) {
+  return new Promise((resolve) => {
+    let socket
+    let settled = false
+    let timer
+    const finish = (address) => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      if (socket !== undefined) {
+        try { socket.close() } catch { /* already closed */ }
+      }
+      resolve(address)
+    }
+    try {
+      socket = createSocket('udp4')
+    } catch {
+      resolve('')
+      return
+    }
+    timer = setTimeout(() => finish(''), Math.max(100, timeoutMs))
+    if (typeof timer.unref === 'function') timer.unref()
+    socket.once('error', () => finish(''))
+    socket.once('connect', () => {
+      let address = ''
+      try {
+        const local = socket.address()
+        address = normalizeIPv4(local?.address)
+      } catch {
+        address = ''
+      }
+      if (address.startsWith('127.') || address.startsWith('169.254.') || address === '0.0.0.0') address = ''
+      finish(address)
+    })
+    try {
+      socket.connect(53, '8.8.8.8')
+    } catch {
+      finish('')
+    }
+  })
+}
+
+/** Outbound probe first, then virtual-adapter-filtered interface selection. */
+export async function detectLanIPv4() {
+  if (cachedLanIPv4 !== '') return { host: cachedLanIPv4, warning: '' }
+  if (lanProbePromise === null) lanProbePromise = probeOutboundIPv4()
+  const probed = await lanProbePromise
+  if (probed !== '') cachedLanIPv4 = probed
+  else {
+    try {
+      const selected = selectLanIPv4(networkInterfaces())
+      if (selected !== '') cachedLanIPv4 = selected
+    } catch {
+      // fall through to loopback
+    }
+  }
+  const host = cachedLanIPv4 === '' ? '127.0.0.1' : cachedLanIPv4
+  return {
+    host,
+    warning: host === '127.0.0.1'
+      ? '仅本机可用：未能探测局域网出口地址，请用 host 参数指定 IPv4。'
+      : '',
+  }
+}
+
+/** Resolve an optional host override (strict IPv4) or auto-detect the LAN IP. */
+export async function resolveLanHost(override) {
+  if (override !== undefined && override !== null && String(override).trim() !== '') {
+    const host = normalizeIPv4(override)
+    if (host === '') throw new CollabError('host 必须是合法 IPv4 地址（例如 192.168.1.20）。')
+    return {
+      host,
+      warning: host === '127.0.0.1' ? '仅本机可用：host 指定了回环地址。' : '',
+    }
+  }
+  return await detectLanIPv4()
+}
+
+/** Last-resort synchronous address (cached probe, then pure interface fallback). */
+function localIPv4() {
+  if (cachedLanIPv4 !== '') return cachedLanIPv4
+  try {
+    return selectLanIPv4(networkInterfaces()) || '127.0.0.1'
+  } catch {
+    return '127.0.0.1'
+  }
 }
 
 function pairUdpPortOf(options) {
@@ -299,7 +436,8 @@ export async function startPairResponder(code, options = {}) {
   const httpPort = Number.isSafeInteger(options.httpPort) && options.httpPort > 0 ? options.httpPort : 0
   const instance = typeof options.instance === 'string' ? options.instance : ''
   const deviceName = typeof options.deviceName === 'string' ? options.deviceName : ''
-  const ip = typeof options.ip === 'string' && options.ip !== '' ? options.ip : localIPv4()
+  const requestedIp = normalizeIPv4(options.ip)
+  const ip = requestedIp !== '' ? requestedIp : (await detectLanIPv4()).host
   const socket = createSocket({ type: 'udp4', reuseAddr: true })
   const rates = new Map()
   let closed = false
@@ -905,6 +1043,11 @@ export function apply(ctx, rawConfig) {
   let pairResponder = null
   let presenceTimer
   const peerPresence = new Map()
+  const shares = new Map()
+  const shareWaiters = new Map()
+  let shareServer = null
+  let shareServerPort = 0
+  let shareCleanupTimer
   let remoteLoopActive = false
   const queues = new Map()
   let remoteCursor = 0
@@ -928,6 +1071,7 @@ export function apply(ctx, rawConfig) {
   const domainReady = openStorage()
 
   ctx.effect(() => async () => {
+    await stopShareServer()
     await stopPairInfrastructure()
     const domain = await domainReady.catch(() => undefined)
     if (domain !== undefined) {
@@ -962,6 +1106,7 @@ export function apply(ctx, rawConfig) {
     alive = false
     if (watchdogTimer !== undefined) clearInterval(watchdogTimer)
     if (presenceTimer !== undefined) clearInterval(presenceTimer)
+    if (shareCleanupTimer !== undefined) clearInterval(shareCleanupTimer)
     for (const timer of outboxTimers.values()) clearTimeout(timer)
     outboxTimers.clear()
     if (remoteOutboxTimer !== undefined) clearTimeout(remoteOutboxTimer)
@@ -973,6 +1118,12 @@ export function apply(ctx, rawConfig) {
   if (cfg.autoNudge) watchdogTimer = setInterval(() => { void runWatchdog() }, 60000)
   presenceTimer = setInterval(() => { if (alive) void sendPairPresence() }, PAIR_PRESENCE_INTERVAL_MS)
   if (typeof presenceTimer.unref === 'function') presenceTimer.unref()
+  shareCleanupTimer = setInterval(() => {
+    if (!alive) return
+    purgeExpiredShares()
+    if (shares.size === 0) void stopShareServer()
+  }, 30000)
+  if (typeof shareCleanupTimer.unref === 'function') shareCleanupTimer.unref()
   setTimeout(() => { void recoverPendingLinks() }, 5000)
   setTimeout(() => { if (alive) void recoverRemoteInbound() }, 5500)
   setTimeout(() => { void backfillProjects() }, 3000)
@@ -982,6 +1133,7 @@ export function apply(ctx, rawConfig) {
   setTimeout(() => { if (alive) void recoverRemoteOutbox() }, 7000)
   setTimeout(() => { if (alive) void recoverDigestBatches() }, 7500)
   setTimeout(() => { if (alive) void recoverPairHost() }, 3500)
+  setTimeout(() => { if (alive) void recoverShares() }, 5600)
   setTimeout(() => { if (alive) void remoteLoop() }, 2000)
 
   registerTools()
@@ -1185,6 +1337,14 @@ export function apply(ctx, rawConfig) {
           if (remoteInbound.size !== rawCount) remoteInboundDirty = true
         }
         if (key === 'pair') pairState = normalizePairState(value)
+        if (typeof key === 'string' && key.startsWith('share:')) {
+          const share = normalizeShareRecord(value)
+          if (share === undefined || share.expiresAt <= Date.now()) {
+            await domain.table('state').delete(key).catch(() => undefined)
+          } else {
+            shares.set(share.id, share)
+          }
+        }
         if (typeof key === 'string' && key.startsWith('digest:')) {
           const managerId = key.slice('digest:'.length)
           const record = normalizeDigestRecord(value)
@@ -1360,6 +1520,7 @@ export function apply(ctx, rawConfig) {
       peer,
       httpPort: Number.isSafeInteger(value.httpPort) && value.httpPort > 0 && value.httpPort <= 65535 ? value.httpPort : null,
       instance: typeof value.instance === 'string' ? value.instance : '',
+      host: normalizeIPv4(value.host),
       createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
     }
   }
@@ -1831,7 +1992,7 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Commit a code/rotate as an ntfy-only host (used when no previous host exists). */
-  async function commitPairNtfyFallback(generated, derived, createdAt, warning) {
+  async function commitPairNtfyFallback(generated, derived, createdAt, warning, host) {
     await stopPairInfrastructure()
     pairState = {
       role: 'host',
@@ -1841,6 +2002,7 @@ export function apply(ctx, rawConfig) {
       peer: null,
       httpPort: null,
       instance: '',
+      host,
       createdAt,
     }
     await persistPairState()
@@ -1849,7 +2011,7 @@ export function apply(ctx, rawConfig) {
     return {
       ok: true,
       code: generated.code,
-      address: `${localIPv4()}:${cfg.pairUdpPort}`,
+      address: `${host}:${cfg.pairUdpPort}`,
       httpPort: null,
       deviceName: cfg.deviceName,
       createdAt: new Date(createdAt).toISOString(),
@@ -1863,7 +2025,10 @@ export function apply(ctx, rawConfig) {
    * is stopped, so clients never observe a dead HTTP port. On failure with an
    * existing host, the old hub/responder are kept and an error is returned.
    */
-  async function pairCodeAction() {
+  async function pairCodeAction(hostOverride) {
+    const resolvedHost = await resolveLanHost(hostOverride)
+    const host = resolvedHost.host
+    const hostWarning = resolvedHost.warning
     const generated = encodePairCode()
     const derived = derivePairConfig(generated.code)
     const createdAt = Date.now()
@@ -1880,10 +2045,10 @@ export function apply(ctx, rawConfig) {
       const detail = `内嵌 hub 启动失败：${error instanceof Error ? error.message : String(error)}`
       if (hadHost) {
         ctx.logger.warn(`collab-pair: keeping the previous pair host: ${detail}`)
-        return { ok: false, state: 'failed', reason: 'hub-start-failed', detail }
+        return { ok: false, state: 'failed', reason: 'hub-start-failed', detail, ...(hostWarning === '' ? {} : { warning: hostWarning }) }
       }
       ctx.logger.warn(`collab-pair: ${detail}；回退 ntfy`)
-      return await commitPairNtfyFallback(generated, derived, createdAt, detail)
+      return await commitPairNtfyFallback(generated, derived, createdAt, [hostWarning, detail].filter(Boolean).join('；'), host)
     }
 
     let oldResponderClosed = false
@@ -1897,19 +2062,22 @@ export function apply(ctx, rawConfig) {
         httpPort: newHub.port,
         instance: newHub.instance,
         deviceName: cfg.deviceName,
-        ip: localIPv4(),
+        ip: host,
       })
     } catch (error) {
       const detail = `局域网发现 responder 启动失败：${error instanceof Error ? error.message : String(error)}`
       await stopHubHandle(newHub)
       if (oldResponderClosed && previousState?.role === 'host' && previousHub !== null) {
         try {
+          const previousHost = previousState.host !== undefined && previousState.host !== ''
+            ? previousState.host
+            : (await detectLanIPv4()).host
           pairResponder = await startPairResponder(previousState.code, {
             udpPort: cfg.pairUdpPort,
             httpPort: previousHub.port,
             instance: previousHub.instance,
             deviceName: cfg.deviceName,
-            ip: localIPv4(),
+            ip: previousHost,
           })
         } catch (restoreError) {
           pairResponder = null
@@ -1918,10 +2086,10 @@ export function apply(ctx, rawConfig) {
       }
       if (hadHost) {
         ctx.logger.warn(`collab-pair: rotate failed; previous pair host kept: ${detail}`)
-        return { ok: false, state: 'failed', reason: 'responder-start-failed', detail }
+        return { ok: false, state: 'failed', reason: 'responder-start-failed', detail, ...(hostWarning === '' ? {} : { warning: hostWarning }) }
       }
       ctx.logger.warn(`collab-pair: ${detail}；回退 ntfy`)
-      return await commitPairNtfyFallback(generated, derived, createdAt, detail)
+      return await commitPairNtfyFallback(generated, derived, createdAt, [hostWarning, detail].filter(Boolean).join('；'), host)
     }
 
     // Both new endpoints are ready; only now take the old hub down.
@@ -1936,6 +2104,7 @@ export function apply(ctx, rawConfig) {
       peer: null,
       httpPort: newHub.port,
       instance: newHub.instance,
+      host,
       createdAt,
     }
     // Persist before touching config: a config edit may reload the plugin.
@@ -1945,10 +2114,11 @@ export function apply(ctx, rawConfig) {
     return {
       ok: true,
       code: generated.code,
-      address: `${localIPv4()}:${cfg.pairUdpPort}`,
+      address: `${host}:${cfg.pairUdpPort}`,
       httpPort: newHub.port,
       deviceName: cfg.deviceName,
       createdAt: new Date(createdAt).toISOString(),
+      ...(hostWarning === '' ? {} : { warning: hostWarning }),
     }
   }
 
@@ -2089,6 +2259,8 @@ export function apply(ctx, rawConfig) {
       return
     }
     if (cfg.relayMode !== 'hub' || cfg.hubToken !== derived.token) return
+    const recoveryHost = pairState.host !== '' ? pairState.host : (await detectLanIPv4()).host
+    if (pairState.host === '') pairState.host = recoveryHost
     try {
       let hub
       if (pairState.httpPort !== null && pairState.httpPort > 0) {
@@ -2107,7 +2279,7 @@ export function apply(ctx, rawConfig) {
           httpPort: hub.port,
           instance: hub.instance,
           deviceName: cfg.deviceName,
-          ip: localIPv4(),
+          ip: recoveryHost,
         })
       } catch (error) {
         ctx.logger.warn(`collab-pair: pair responder recovery failed: ${String(error)}`)
@@ -2123,6 +2295,628 @@ export function apply(ctx, rawConfig) {
     } catch (error) {
       ctx.logger.warn(`collab-pair: restoring the embedded hub failed: ${String(error)}`)
     }
+  }
+
+  // ---------------------------------------------------------------- shares
+
+  /** Validate one persisted share record; undefined means "drop it". */
+  function normalizeShareRecord(value) {
+    if (value === null || typeof value !== 'object') return undefined
+    if (typeof value.id !== 'string' || !/^sh_[a-f0-9]{8,32}$/.test(value.id)) return undefined
+    if (typeof value.token !== 'string' || !/^[a-f0-9]{48}$/.test(value.token)) return undefined
+    if (value.mode !== 'view' && value.mode !== 'write') return undefined
+    if (typeof value.sessionId !== 'string' || value.sessionId === '') return undefined
+    if (!Number.isFinite(value.expiresAt) || !Number.isFinite(value.createdAt)) return undefined
+    const events = []
+    for (const entry of Array.isArray(value.events) ? value.events.slice(-cfg.shareMaxEvents) : []) {
+      if (entry === null || typeof entry !== 'object') continue
+      if (!Number.isSafeInteger(entry.seq) || entry.seq < 1) continue
+      if (typeof entry.text !== 'string' || entry.text === '') continue
+      events.push({
+        seq: entry.seq,
+        at: Number.isFinite(entry.at) ? entry.at : Date.now(),
+        role: typeof entry.role === 'string' && entry.role !== '' ? entry.role : 'assistant',
+        text: clip(entry.text, cfg.maxRelayChars),
+      })
+    }
+    events.sort((left, right) => left.seq - right.seq)
+    const lastSeq = events.length === 0 ? 0 : events[events.length - 1].seq
+    return {
+      id: value.id,
+      token: value.token,
+      mode: value.mode,
+      sessionId: value.sessionId,
+      title: typeof value.title === 'string' && value.title !== '' ? value.title : value.sessionId,
+      createdAt: value.createdAt,
+      expiresAt: value.expiresAt,
+      seq: Number.isSafeInteger(value.seq) && value.seq >= lastSeq ? value.seq : lastSeq,
+      backfill: value.backfill === true,
+      host: normalizeIPv4(value.host),
+      events,
+      sendTimes: [],
+      persistChain: Promise.resolve(),
+    }
+  }
+
+  function serializeShare(share) {
+    return {
+      id: share.id,
+      token: share.token,
+      mode: share.mode,
+      sessionId: share.sessionId,
+      title: share.title,
+      createdAt: share.createdAt,
+      expiresAt: share.expiresAt,
+      seq: share.seq,
+      backfill: share.backfill,
+      host: share.host,
+      events: share.events.map((event) => ({ ...event })),
+    }
+  }
+
+  async function persistShareRecord(share) {
+    const snapshot = serializeShare(share)
+    const run = async () => {
+      const domain = await remoteReady.catch(() => undefined)
+      if (domain === undefined) return
+      try {
+        await domain.table('state').put(`share:${share.id}`, snapshot)
+      } catch (error) {
+        ctx.logger.warn(`collab-pair: persisting share ${share.id} failed: ${String(error)}`)
+      }
+    }
+    share.persistChain = (share.persistChain ?? Promise.resolve()).then(run, run)
+    return share.persistChain
+  }
+
+  async function deleteShareRecord(id) {
+    const domain = await remoteReady.catch(() => undefined)
+    if (domain === undefined) return
+    try {
+      await domain.table('state').delete(`share:${id}`)
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: deleting share ${id} failed: ${String(error)}`)
+    }
+  }
+
+  /** Start the HTTP server once; returns its actual port. */
+  function ensureShareServer() {
+    if (shareServer !== null) return Promise.resolve(shareServerPort)
+    return new Promise((resolve, reject) => {
+      const server = createServer((request, response) => {
+        void handleShareHttp(request, response).catch((error) => {
+          ctx.logger.warn(`collab-pair: share HTTP request failed: ${String(error)}`)
+          if (!response.writableEnded) sendShareJson(response, 500, { ok: false, error: 'internal' })
+        })
+      })
+      let settled = false
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        try { server.close() } catch { /* not listening yet */ }
+        reject(new CollabError(`共享服务启动失败：${error instanceof Error ? error.message : String(error)}`))
+      }
+      server.once('error', fail)
+      server.listen(cfg.sharePort, '0.0.0.0', () => {
+        if (settled) {
+          try { server.close() } catch { /* ignore */ }
+          return
+        }
+        settled = true
+        const address = server.address()
+        shareServer = server
+        shareServerPort = address !== null && typeof address === 'object' ? address.port : cfg.sharePort
+        server.on('error', (error) => ctx.logger.warn(`collab-pair: share server error: ${String(error)}`))
+        resolve(shareServerPort)
+      })
+    })
+  }
+
+  async function stopShareServer() {
+    const server = shareServer
+    shareServer = null
+    shareServerPort = 0
+    for (const share of shares.values()) closeShareWaiters(share)
+    if (server === null) return
+    await new Promise((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        try { server.closeAllConnections?.() } catch { /* ignore */ }
+        finish()
+      }, 2000)
+      try {
+        server.close(() => {
+          clearTimeout(timer)
+          finish()
+        })
+      } catch {
+        clearTimeout(timer)
+        finish()
+      }
+    })
+  }
+
+  /** Close every long-poll waiter for one share with an `{ok:false,error}` body. */
+  function closeShareWaiters(share, error = 'closed') {
+    const set = shareWaiters.get(share.id)
+    if (set === undefined) return
+    for (const waiter of [...set]) waiter.finish({ ok: false, error }, 200)
+  }
+
+  function purgeExpiredShares() {
+    const now = Date.now()
+    let removed = false
+    for (const [id, share] of [...shares.entries()]) {
+      if (share.expiresAt > now) continue
+      shares.delete(id)
+      closeShareWaiters(share)
+      void (async () => {
+        await share.persistChain.catch(() => undefined)
+        await deleteShareRecord(id)
+      })()
+      removed = true
+      ctx.logger.info(`collab-pair: share ${id} expired`)
+    }
+    if (removed && shares.size === 0) void stopShareServer()
+  }
+
+  function shareUrl(share) {
+    if (shareServerPort <= 0) return ''
+    const host = share.host !== undefined && share.host !== '' ? share.host : localIPv4()
+    return `http://${host}:${shareServerPort}/s/${share.id}?t=${share.token}`
+  }
+
+  function shareView(share) {
+    return {
+      id: share.id,
+      mode: share.mode,
+      title: share.title,
+      url: shareUrl(share),
+      expiresAt: isoTime(share.expiresAt),
+      viewers: shareWaiters.get(share.id)?.size ?? 0,
+      backfill: share.backfill,
+    }
+  }
+
+  function shareStatusAction() {
+    purgeExpiredShares()
+    return {
+      ok: true,
+      running: shareServer !== null,
+      port: shareServerPort > 0 ? shareServerPort : null,
+      shares: [...shares.values()].map(shareView),
+    }
+  }
+
+  function shareListAction() {
+    purgeExpiredShares()
+    return { ok: true, shares: [...shares.values()].map(shareView) }
+  }
+
+  async function shareStartAction(sessionId, mode, ttlMinutes, hostOverride) {
+    const shareMode = mode === 'view' ? 'view' : (mode === undefined || mode === 'write' ? 'write' : '')
+    if (shareMode === '') throw new CollabError('mode 必须是 view 或 write。')
+    await remoteReady.catch(() => undefined)
+    const ttl = clampInt(ttlMinutes === undefined ? cfg.shareTtlMinutes : ttlMinutes, 5, 10080, cfg.shareTtlMinutes)
+    const resolved = await resolveLanHost(hostOverride)
+    const session = ctx.sessions.get(sessionId)
+    let title = typeof session?.title === 'string' ? session.title.trim() : ''
+    if (title === '') title = (await titleOf(sessionId)) ?? ''
+    if (title === '') title = sessionId
+    const history = shareHistoryForSession(sessionId)
+    // Start the server only after the async title lookup, then add the share
+    // synchronously so the 30s cleanup tick can never close an empty server.
+    const port = await ensureShareServer()
+    const now = Date.now()
+    const share = {
+      id: `sh_${randomBytes(8).toString('hex')}`,
+      token: randomBytes(24).toString('hex'),
+      mode: shareMode,
+      sessionId,
+      title: clip(title, 200),
+      createdAt: now,
+      expiresAt: now + ttl * 60000,
+      seq: 0,
+      backfill: history.available,
+      host: resolved.host,
+      events: [],
+      sendTimes: [],
+      persistChain: Promise.resolve(),
+    }
+    for (const row of history.rows.slice(-cfg.shareMaxEvents)) {
+      share.seq += 1
+      share.events.push({ seq: share.seq, at: row.at, role: row.role, text: row.text })
+    }
+    shares.set(share.id, share)
+    await persistShareRecord(share)
+    return {
+      ok: true,
+      share: {
+        id: share.id,
+        token: share.token,
+        url: shareUrl(share),
+        mode: share.mode,
+        sessionId: share.sessionId,
+        title: share.title,
+        expiresAt: isoTime(share.expiresAt),
+        port,
+        backfill: share.backfill,
+      },
+      ...(resolved.warning === '' ? {} : { warning: resolved.warning }),
+    }
+  }
+
+  async function shareStopAction(id) {
+    purgeExpiredShares()
+    const targets = id === undefined
+      ? [...shares.values()]
+      : (shares.get(id) === undefined ? [] : [shares.get(id)])
+    for (const share of targets) {
+      shares.delete(share.id)
+      closeShareWaiters(share)
+      await share.persistChain.catch(() => undefined)
+      await deleteShareRecord(share.id)
+      ctx.logger.info(`collab-pair: share ${share.id} stopped`)
+    }
+    if (shares.size === 0) await stopShareServer()
+    return { ok: true, stopped: targets.map((share) => share.id) }
+  }
+
+  /** Restore persisted shares after startup and bring their HTTP server back. */
+  async function recoverShares() {
+    await remoteReady.catch(() => undefined)
+    if (!alive) return
+    purgeExpiredShares()
+    if (shares.size === 0) return
+    try {
+      if ([...shares.values()].some((share) => share.host === '')) {
+        const detected = await detectLanIPv4()
+        for (const share of shares.values()) {
+          if (share.host !== '') continue
+          share.host = detected.host
+          await persistShareRecord(share)
+        }
+      }
+      const port = await ensureShareServer()
+      ctx.logger.info(`collab-pair: restored ${shares.size} share(s) on port ${port}`)
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: restoring shares failed: ${String(error)}`)
+    }
+  }
+
+  function shareTokenMatches(share, token) {
+    if (typeof token !== 'string' || token.length !== share.token.length) return false
+    try {
+      return timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(share.token, 'utf8'))
+    } catch {
+      return false
+    }
+  }
+
+  function activeShare(id, token) {
+    const share = shares.get(id)
+    if (share === undefined) return undefined
+    if (share.expiresAt <= Date.now()) {
+      purgeExpiredShares()
+      return undefined
+    }
+    return shareTokenMatches(share, token) ? share : undefined
+  }
+
+  function shareEventsPayload(share, since) {
+    const events = share.events
+      .filter((event) => event.seq > since)
+      .map((event) => ({ seq: event.seq, at: event.at, role: event.role, text: event.text }))
+    return {
+      ok: true,
+      share: { mode: share.mode, title: share.title, status: 'active' },
+      events,
+      next: share.seq,
+    }
+  }
+
+  function holdShareEvents(share, since, response) {
+    const set = shareWaiters.get(share.id) ?? new Set()
+    shareWaiters.set(share.id, set)
+    const waiter = { since, done: false, timer: null, finish: null }
+    waiter.finish = (body, status = 200) => {
+      if (waiter.done) return
+      waiter.done = true
+      if (waiter.timer !== null) clearTimeout(waiter.timer)
+      set.delete(waiter)
+      if (set.size === 0) shareWaiters.delete(share.id)
+      if (!response.writableEnded) sendShareJson(response, status, body)
+    }
+    response.on('close', () => {
+      if (!waiter.done) {
+        waiter.done = true
+        if (waiter.timer !== null) clearTimeout(waiter.timer)
+        set.delete(waiter)
+        if (set.size === 0) shareWaiters.delete(share.id)
+      }
+    })
+    set.add(waiter)
+    waiter.timer = setTimeout(() => waiter.finish(shareEventsPayload(share, since)), SHARE_POLL_MS)
+  }
+
+  function wakeShareWaiters(share) {
+    const set = shareWaiters.get(share.id)
+    if (set === undefined) return
+    for (const waiter of [...set]) waiter.finish(shareEventsPayload(share, waiter.since))
+  }
+
+  function appendShareEvent(share, row) {
+    share.seq += 1
+    share.events.push({ seq: share.seq, at: row.at, role: row.role, text: row.text })
+    if (share.events.length > cfg.shareMaxEvents) share.events.splice(0, share.events.length - cfg.shareMaxEvents)
+    void persistShareRecord(share)
+    wakeShareWaiters(share)
+  }
+
+  /** One session event -> {at, role, text}, or undefined when not shareable. */
+  function shareEventRow(event) {
+    if (event === null || typeof event !== 'object') return undefined
+    const at = Number.isFinite(event.time) ? event.time : Date.now()
+    if (event.type === 'user/message' || event.type === 'assistant/message') {
+      const text = messageText(event.data)
+      if (text === '') return undefined
+      return { at, role: event.type === 'user/message' ? 'user' : 'assistant', text: clip(text, cfg.maxRelayChars) }
+    }
+    if (event.type === 'tool/call') {
+      const name = typeof event.data?.name === 'string' && event.data.name !== '' ? event.data.name : 'tool'
+      let raw = typeof event.data?.arguments === 'string' ? event.data.arguments : ''
+      if (raw === '' && event.data?.arguments !== null && typeof event.data?.arguments === 'object') {
+        try { raw = JSON.stringify(event.data.arguments) } catch { raw = '' }
+      }
+      let brief = ''
+      if (raw !== '') {
+        try {
+          const parsed = JSON.parse(raw)
+          if (parsed !== null && typeof parsed === 'object') {
+            for (const key of ['task', 'prompt', 'summary', 'query', 'command', 'path', 'alias']) {
+              if (typeof parsed[key] === 'string' && parsed[key] !== '') {
+                brief = parsed[key]
+                break
+              }
+            }
+          } else {
+            brief = String(parsed)
+          }
+        } catch {
+          brief = raw
+        }
+        brief = brief.replace(/\s+/g, ' ').trim()
+      }
+      return { at, role: 'tool', text: clip(brief === '' ? name : `${name} ${brief}`, 300) }
+    }
+    return undefined
+  }
+
+  function shareHistoryForSession(sessionId) {
+    const session = ctx.sessions.get(sessionId)
+    if (session === undefined || typeof session.ownEvents !== 'function') return { available: false, rows: [] }
+    let events
+    try {
+      events = session.ownEvents()
+    } catch {
+      return { available: false, rows: [] }
+    }
+    const rows = []
+    for (const event of Array.isArray(events) ? events : []) {
+      const row = shareEventRow(event)
+      if (row !== undefined) rows.push(row)
+    }
+    return { available: true, rows: rows.slice(-cfg.shareMaxEvents) }
+  }
+
+  function captureShareEvent(session, event) {
+    if (shares.size === 0) return
+    const sessionId = typeof session?.id === 'string' ? session.id : undefined
+    if (sessionId === undefined) return
+    const row = shareEventRow(event)
+    if (row === undefined) return
+    for (const share of shares.values()) {
+      if (share.sessionId !== sessionId || share.expiresAt <= Date.now()) continue
+      appendShareEvent(share, row)
+    }
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (character) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[character]))
+  }
+
+  function fallbackShareHtml(share) {
+    return `<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(share.title)}</title>
+<style>body{font:14px/1.6 system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#222}
+#messages div{padding:8px 10px;border-bottom:1px solid #eee;white-space:pre-wrap}#messages .user{background:#f5f8ff}
+#messages .tool{color:#777;font-size:12px}form{display:flex;gap:8px;margin-top:16px}input{flex:1;padding:8px}
+button{padding:8px 14px}</style></head>
+<body><h1>${escapeHtml(share.title)}</h1><p>共享会话（${share.mode === 'write' ? '可回话' : '只读'}）</p>
+<div id="messages"></div>
+<form id="form"><input id="text" autocomplete="off" placeholder="${share.mode === 'write' ? '输入消息…' : '只读分享'}" ${share.mode === 'write' ? '' : 'disabled'}><button ${share.mode === 'write' ? '' : 'disabled'}>发送</button></form>
+<script>
+(function(){
+  var token = new URLSearchParams(location.search).get('t') || '';
+  var id = location.pathname.split('/')[2];
+  var next = 0, box = document.getElementById('messages');
+  function add(event) {
+    var row = document.createElement('div');
+    row.className = event.role;
+    row.textContent = '[' + event.role + '] ' + event.text;
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  }
+  function poll() {
+    fetch('/s/' + encodeURIComponent(id) + '/events?t=' + encodeURIComponent(token) + '&since=' + next, {cache:'no-store'})
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        if (data && data.ok) {
+          (data.events || []).forEach(function (event) { add(event); next = Math.max(next, event.seq); });
+        }
+      }).catch(function () {}).then(function () { setTimeout(poll, 800); });
+  }
+  var form = document.getElementById('form');
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var input = document.getElementById('text');
+    var text = input.value.trim();
+    if (!text) return;
+    fetch('/s/' + encodeURIComponent(id) + '/send', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({t:token,text:text})})
+      .then(function (response) { return response.json(); })
+      .then(function (data) { if (data && data.ok) input.value = ''; else alert((data && data.error) || '发送失败'); })
+      .catch(function () { alert('发送失败'); });
+  });
+  poll();
+})();
+</script></body></html>`
+  }
+
+  async function readViewerHtml(share) {
+    try {
+      return await readFile(SHARE_VIEWER_PATH, 'utf8')
+    } catch {
+      return fallbackShareHtml(share)
+    }
+  }
+
+  function sendShareJson(response, status, payload) {
+    if (response.writableEnded) return
+    response.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store, max-age=0',
+      'x-content-type-options': 'nosniff',
+    })
+    response.end(JSON.stringify(payload))
+  }
+
+  function sendShareHtml(response, html) {
+    if (response.writableEnded) return
+    response.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store, max-age=0',
+      'x-content-type-options': 'nosniff',
+    })
+    response.end(html)
+  }
+
+  function readShareBody(request, limit = 64 * 1024) {
+    return new Promise((resolve, reject) => {
+      const chunks = []
+      let size = 0
+      let settled = false
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        reject(error)
+      }
+      request.on('data', (chunk) => {
+        if (settled) return
+        size += chunk.length
+        if (size > limit) {
+          fail(new Error('body too large'))
+          try { request.destroy() } catch { /* ignore */ }
+          return
+        }
+        chunks.push(chunk)
+      })
+      request.on('end', () => {
+        if (settled) return
+        settled = true
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'))
+        } catch (error) {
+          reject(error)
+        }
+      })
+      request.on('error', fail)
+    })
+  }
+
+  async function handleShareHttp(request, response) {
+    const url = new URL(request.url ?? '/', 'http://share.local')
+    const parts = url.pathname.split('/').filter((part) => part !== '')
+    if (parts[0] !== 's' || parts.length < 2) {
+      sendShareJson(response, 404, { ok: false, error: 'not-found' })
+      return
+    }
+    let id = ''
+    try {
+      id = decodeURIComponent(parts[1])
+    } catch {
+      sendShareJson(response, 404, { ok: false, error: 'not-found' })
+      return
+    }
+    if (request.method === 'GET' && parts.length === 2) {
+      const share = activeShare(id, url.searchParams.get('t'))
+      if (share === undefined) {
+        sendShareJson(response, 404, { ok: false, error: 'not-found' })
+        return
+      }
+      sendShareHtml(response, await readViewerHtml(share))
+      return
+    }
+    if (request.method === 'GET' && parts.length === 3 && parts[2] === 'events') {
+      const share = activeShare(id, url.searchParams.get('t'))
+      if (share === undefined) {
+        sendShareJson(response, 404, { ok: false, error: 'not-found' })
+        return
+      }
+      const sinceRaw = Number(url.searchParams.get('since') ?? '0')
+      const since = Number.isSafeInteger(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0
+      const payload = shareEventsPayload(share, since)
+      if (payload.events.length > 0) sendShareJson(response, 200, payload)
+      else holdShareEvents(share, since, response)
+      return
+    }
+    if (request.method === 'POST' && parts.length === 3 && parts[2] === 'send') {
+      let body
+      try {
+        body = await readShareBody(request)
+      } catch {
+        sendShareJson(response, 400, { ok: false, error: 'bad-request' })
+        return
+      }
+      const share = activeShare(id, typeof body?.t === 'string' ? body.t : '')
+      if (share === undefined) {
+        sendShareJson(response, 404, { ok: false, error: 'not-found' })
+        return
+      }
+      if (share.mode === 'view') {
+        sendShareJson(response, 403, { ok: false, error: 'read-only' })
+        return
+      }
+      const now = Date.now()
+      share.sendTimes = (share.sendTimes ?? []).filter((at) => now - at < SHARE_SEND_RATE_WINDOW_MS)
+      if (share.sendTimes.length >= SHARE_SEND_RATE_MAX) {
+        sendShareJson(response, 429, { ok: false, error: 'rate-limited' })
+        return
+      }
+      share.sendTimes.push(now)
+      const text = typeof body?.text === 'string' ? body.text.trim() : ''
+      if (text === '') {
+        sendShareJson(response, 400, { ok: false, error: 'empty' })
+        return
+      }
+      try {
+        await deliver(share.sessionId, clip(text, cfg.maxRelayChars), `share-${share.id}-${Date.now()}-${randomBytes(4).toString('hex')}`, 'queue', AbortSignal.timeout(PROMPT_TIMEOUT_MS))
+      } catch (error) {
+        ctx.logger.warn(`collab-pair: share ${share.id} delivery failed: ${String(error)}`)
+        sendShareJson(response, 502, { ok: false, error: 'delivery-failed' })
+        return
+      }
+      sendShareJson(response, 200, { ok: true, queued: true })
+      return
+    }
+    sendShareJson(response, 404, { ok: false, error: 'not-found' })
   }
 
   // ------------------------------------------------------------ session to-do
@@ -3946,6 +4740,7 @@ export function apply(ctx, rawConfig) {
 
   /** Global post-commit listener: relay a worker turn that answered a dispatch. */
   function onSessionEvent(session, event) {
+    captureShareEvent(session, event)
     if (event?.type !== 'turn/end') return
     void advanceQueue(session, event).catch((error) => ctx.logger.warn(`collab-pair: advancing a queue failed: ${String(error)}`))
     releaseManagerBatch(session, event)
@@ -5060,9 +5855,9 @@ export function apply(ctx, rawConfig) {
     }
     ctx.commands.register({
       name: 'collab',
-      description: '双对话协作：查看全部任务、配对码、关联员工、阶段队列、跨设备中继、设置项目名、配置预设与语言、派发任务、收尾或解除。',
+      description: '双对话协作：查看全部任务、配对码、共享会话、关联员工、阶段队列、跨设备中继、设置项目名、配置预设与语言、派发任务、收尾或解除。',
       input: {
-        hint: 'tasks | status | pair --action code|rotate|join|status|unpair | queue --action add --prompt ... | link --peer <id|new> | create --name <名字> | manage --name <名字> | stage --action add --prompt ... | relay --action set --mode hub|ntfy | remote --action link --device <名> --worker <别名> | project --name <项目名> | dispatch --worker <id> --task ... | done --worker <id> --summary ...',
+        hint: 'tasks | status | pair --action code|rotate|join|status|unpair | share --action start|stop|list|status | queue --action add --prompt ... | link --peer <id|new> | create --name <名字> | manage --name <名字> | stage --action add --prompt ... | relay --action set --mode hub|ntfy | remote --action link --device <名> --worker <别名> | project --name <项目名> | dispatch --worker <id> --task ... | done --worker <id> --summary ...',
       },
       handler: async (invocation) => {
         try {
@@ -5173,10 +5968,32 @@ export function apply(ctx, rawConfig) {
             }
             return { kind: 'success', text: JSON.stringify({ ok: true, worker, prompted: true }) }
           }
+          if (action === 'share') {
+            const sub = typeof args?.action === 'string' ? args.action : 'status'
+            const agent = invocation.agent
+            if (sub === 'start') {
+              const sessionId = typeof args?.session === 'string' && args.session.trim() !== ''
+                ? args.session.trim()
+                : (agent?.id ?? '')
+              if (sessionId === '') return { kind: 'error', text: '无法确定要共享的会话。' }
+              const mode = typeof args?.mode === 'string' ? args.mode : 'write'
+              const ttlMinutes = args?.ttlMinutes === undefined ? undefined : Number(args.ttlMinutes)
+              const host = typeof args?.host === 'string' ? args.host : undefined
+              return { kind: 'success', text: JSON.stringify(await shareStartAction(sessionId, mode, ttlMinutes, host)) }
+            }
+            if (sub === 'stop') {
+              const id = typeof args?.id === 'string' && args.id.trim() !== '' ? args.id.trim() : undefined
+              return { kind: 'success', text: JSON.stringify(await shareStopAction(id)) }
+            }
+            if (sub === 'list') return { kind: 'success', text: JSON.stringify(shareListAction()) }
+            if (sub === 'status') return { kind: 'success', text: JSON.stringify(shareStatusAction()) }
+            return { kind: 'error', text: 'action 必须是 start | stop | list | status。' }
+          }
           if (action === 'pair') {
             const sub = typeof args?.action === 'string' ? args.action : 'status'
             if (sub === 'code' || sub === 'rotate') {
-              return { kind: 'success', text: JSON.stringify(await pairCodeAction()) }
+              const host = typeof args?.host === 'string' ? args.host : undefined
+              return { kind: 'success', text: JSON.stringify(await pairCodeAction(host)) }
             }
             if (sub === 'join') {
               const code = typeof args?.code === 'string' ? args.code : ''

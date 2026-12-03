@@ -10,7 +10,7 @@
 dsh plugin add dsh-collab-pair
 ```
 
-Or install `dsh-collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collab To-do**. The settings UI ships English and Chinese and follows the app language.
+Or install `dsh-collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collab To-do**. The settings UI ships English and Chinese and follows the app language. The published package contains **11 content files + package.json = 12 entries**, including `viewer.html` for shared conversations; `check-pack` enforces that set.
 
 **The plugin only links conversations.** Goals, task breakdown, and acceptance criteria stay with the project manager; the plugin never asks for them again.
 
@@ -166,6 +166,19 @@ Cross-device checklist:
 - both devices use the same `hubRoom` and `hubToken`, with **distinct** `deviceName`s;
 - the worker device registered its alias, and the manager linked that device + alias;
 - remote workers run on their own machine, so files are **not** shared: use a common git remote or network drive, or ask the worker to return patches/text in its report.
+
+## Share one conversation
+
+Share one conversation as a web page; the viewer needs no account.
+
+1. In the conversation to share: `/collab share {"action":"start","mode":"view"}` (use `"mode":"write"` to allow replies).
+2. Open the returned `url`; it contains the share id and token. `/collab share {"action":"status","id":"…"}` / `list` show active shares and `expiresAt`.
+3. `/collab share {"action":"stop","id":"…"}` ends it immediately; opening an expired link returns 404.
+
+- **Modes:** `view` is read-only — `POST /s/:id/send` returns 403. `write` injects the posted text into the shared conversation as a user message (up to 30 sends/minute).
+- **HTTP:** `GET /s/:id?t=…` serves `viewer.html`; `GET /s/:id/events?t=…&since=…` returns incremental events (long-poll up to 20 s); `POST /s/:id/send` accepts `{text}`.
+- **Lifetime:** each share has a TTL (minimum 5 minutes) and keeps the latest 500 events; expired, unknown, or wrong-token links return 404.
+- **Security:** the link is the credential. LAN links use plain HTTP; for access outside the LAN put the URL behind an HTTPS tunnel and treat it as a secret.
 
 ## Stage queue
 
@@ -350,7 +363,7 @@ Cross-device delivery state also persists in the `collab_pair_remote` domain (`s
 dsh plugin add dsh-collab-pair
 ```
 
-或在 DSH 的插件管理里用包名 `dsh-collab-pair` 安装。安装后刷新页面，在 **设置 → 协作待办** 打开。界面中英文跟随应用语言。
+或在 DSH 的插件管理里用包名 `dsh-collab-pair` 安装。安装后刷新页面，在 **设置 → 协作待办** 打开。界面中英文跟随应用语言。发布包含 **11 个内容文件 + package.json = 12 个条目**，其中包含共享对话用的 `viewer.html`；`check-pack` 会校验这个集合。
 
 **插件只做一件事：把员工对话关联到项目经理对话。** 目标、任务拆解、验收标准都由项目经理在对话里掌握，插件不重复收集。
 
@@ -502,6 +515,19 @@ collab_dispatch({ worker: "前端", task: "…" })
 - 两台设备的 `hubRoom`、`hubToken` 相同，`deviceName` **不同**；
 - 员工设备已注册别名，经理设备关联了该设备 + 别名；
 - 远程员工在各自机器上执行，**文件不共享**：用共同的 git remote 或网络盘，或让员工在回报里给出 patch/文本。
+
+## 共享单个对话
+
+把一个对话共享成网页，对方无需账号即可打开。
+
+1. 在要共享的对话里：`/collab share {"action":"start","mode":"view"}`（要允许回复则用 `"mode":"write"`）。
+2. 打开返回的 `url`；链接内含分享 id 和 token。`/collab share {"action":"status","id":"…"}` / `list` 可查看当前分享与 `expiresAt`。
+3. `/collab share {"action":"stop","id":"…"}` 立即停止；过期链接返回 404。
+
+- **模式**：`view` 只读，`POST /s/:id/send` 返回 403；`write` 会把提交的文本作为用户消息注入被共享的对话（每分钟最多 30 次）。
+- **HTTP**：`GET /s/:id?t=…` 返回 `viewer.html`；`GET /s/:id/events?t=…&since=…` 增量拉取（无新消息时长轮询最多 20 秒）；`POST /s/:id/send` 接收 `{text}`。
+- **有效期**：每个分享有 TTL（最短 5 分钟），只保留最近 500 条事件；过期、未知或 token 错误都返回 404。
+- **安全**：链接就是凭据。局域网内是明文 HTTP；要从公网访问，请放在 HTTPS 隧道后，并把链接当作秘密。
 
 ## 阶段队列
 

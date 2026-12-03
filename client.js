@@ -226,6 +226,25 @@ window.__ModuleLoader__.load({
         simplePairConnected: '已连接 {device}',
         simpleMore: '更多设置',
         simpleBack: '回到简洁视图',
+        shareTitle: '共享对话',
+        shareNew: '新建共享',
+        shareModeLabel: '模式',
+        shareModeRead: '只读',
+        shareModeSend: '可发送',
+        shareTtlLabel: '有效期',
+        shareTtl1h: '1 小时',
+        shareTtl24h: '24 小时',
+        shareTtl7d: '7 天',
+        shareEmpty: '还没有共享；点击新建，把链接发给另一台设备。',
+        shareCopy: '复制',
+        shareStop: '停止',
+        shareViewers: '查看者 {count}',
+        shareExpires: '有效期至 {time}',
+        shareCopied: '链接已复制',
+        shareStarted: '共享已创建，链接已复制。',
+        shareStopped: '共享已停止。',
+        shareUnavailable: '共享服务不可用（当前版本没有 /collab share）。',
+        shareNoUrl: '已创建，但没有返回链接。',
         workerBarPending: '我是 {manager} 的员工 · 第 {round} 轮 · 等待本轮回报',
         workerBarLine: '我是 {manager} 的员工 · 第 {round} 轮 · 上次回报 {ago}',
         workerBarNoReport: '我是 {manager} 的员工 · 第 {round} 轮 · 还没有回报',
@@ -536,6 +555,25 @@ window.__ModuleLoader__.load({
         simplePairConnected: 'Connected {device}',
         simpleMore: 'More settings',
         simpleBack: 'Back to simple view',
+        shareTitle: 'Shared conversation',
+        shareNew: 'New share',
+        shareModeLabel: 'Mode',
+        shareModeRead: 'Read-only',
+        shareModeSend: 'Can send',
+        shareTtlLabel: 'Valid for',
+        shareTtl1h: '1 hour',
+        shareTtl24h: '24 hours',
+        shareTtl7d: '7 days',
+        shareEmpty: 'No share yet; create one and send the link to another device.',
+        shareCopy: 'Copy',
+        shareStop: 'Stop',
+        shareViewers: '{count} viewers',
+        shareExpires: 'Until {time}',
+        shareCopied: 'Link copied',
+        shareStarted: 'Share created; link copied.',
+        shareStopped: 'Share stopped.',
+        shareUnavailable: 'Sharing is unavailable in this host build (no /collab share).',
+        shareNoUrl: 'Created, but the host returned no link.',
         workerBarPending: 'Worker under {manager} · round {round} · waiting for this round',
         workerBarLine: 'Worker under {manager} · round {round} · last report {ago}',
         workerBarNoReport: 'Worker under {manager} · round {round} · no report yet',
@@ -802,6 +840,13 @@ window.__ModuleLoader__.load({
       const [rejectNote, setRejectNote] = React.useState('')
       const [simpleMode, setSimpleMode] = React.useState(true)
       const [simplePairStep, setSimplePairStep] = React.useState('none')
+      const [shares, setShares] = React.useState(null)
+      const [shareMode, setShareMode] = React.useState('read')
+      const [shareTtl, setShareTtl] = React.useState('1h')
+      const [shareBusy, setShareBusy] = React.useState(false)
+      const [shareUrl, setShareUrl] = React.useState('')
+      const [shareMessage, setShareMessage] = React.useState(null)
+      const [shareError, setShareError] = React.useState(null)
       const commandsRef = React.useRef(commands)
       commandsRef.current = commands
       const workIdRef = React.useRef(workId)
@@ -936,6 +981,7 @@ window.__ModuleLoader__.load({
           const relay = await readRelay(workId).catch(() => null)
           if (relay !== null && relay.mode !== 'off') await loadAliases(workId).catch(() => undefined)
           await readPairStatus(workId).catch(() => undefined)
+          await readShares(workId).catch(() => undefined)
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
         } finally {
@@ -1507,6 +1553,123 @@ window.__ModuleLoader__.load({
           if (handle !== null) clearTimeout(handle)
         }
       }, [pairState, workId])
+
+      // ------------------------------------------------------------------- shares
+      /** Tolerant reader for the host's share list: shares[] / items[] / a single share. */
+      const shareRowsOf = (value) => {
+        if (Array.isArray(value)) return value
+        if (value === null || typeof value !== 'object') return null
+        if (Array.isArray(value.shares)) return value.shares
+        if (Array.isArray(value.items)) return value.items
+        if (value.share !== null && typeof value.share === 'object') return [value.share]
+        return null
+      }
+
+      const readShares = async (sessionId) => {
+        try {
+          const value = await runCommand(commandsRef.current, sessionId, '/collab share {"action":"list"}')
+          if (workIdRef.current !== sessionId) return value
+          const rows = shareRowsOf(value)
+          setShares(rows === null ? [] : rows)
+          setShareError(rows === null ? t('shareUnavailable') : null)
+          return value
+        } catch {
+          if (workIdRef.current === sessionId) {
+            setShares([])
+            setShareError(t('shareUnavailable'))
+          }
+          return null
+        }
+      }
+
+      const copyShareUrl = async (url) => {
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(String(url))
+            setShareError(null)
+            setShareMessage(t('shareCopied'))
+            return true
+          }
+        } catch {
+          // fall through to the failure note
+        }
+        setShareError(t('pairCopyFailed'))
+        return false
+      }
+
+      const shareStart = async () => {
+        if (workId === undefined) return
+        const sessionId = workId
+        setShareBusy(true)
+        setShareError(null)
+        setShareMessage(null)
+        try {
+          // The host takes ttlMinutes (5..10080) and mode view|write; the UI keeps 1h/24h/7d.
+          const ttlMinutes = shareTtl === '24h' ? 1440 : shareTtl === '7d' ? 10080 : 60
+          const line = `/collab share ${JSON.stringify({ action: 'start', mode: shareMode === 'read' ? 'view' : 'write', ttlMinutes })}`
+          const value = await runCommand(commandsRef.current, sessionId, line)
+          if (workIdRef.current !== sessionId) return
+          const url = value !== null && typeof value === 'object'
+            ? (typeof value.url === 'string' && value.url !== ''
+              ? value.url
+              : value.share !== null && typeof value.share === 'object' && typeof value.share.url === 'string' ? value.share.url : '')
+            : ''
+          if (url === '') {
+            setShareError(t('shareNoUrl'))
+          } else {
+            setShareUrl(url)
+            await copyShareUrl(url)
+            setShareMessage(t('shareStarted'))
+          }
+          await readShares(sessionId)
+        } catch (cause) {
+          if (workIdRef.current !== sessionId) return
+          setShareError(errorText(cause))
+        } finally {
+          setShareBusy(false)
+        }
+      }
+
+      const shareStop = async (id) => {
+        if (workId === undefined) return
+        const sessionId = workId
+        setShareBusy(true)
+        setShareError(null)
+        setShareMessage(null)
+        try {
+          await runCommand(commandsRef.current, sessionId, `/collab share ${JSON.stringify({ action: 'stop', id })}`)
+          if (workIdRef.current !== sessionId) return
+          setShareMessage(t('shareStopped'))
+          await readShares(sessionId)
+        } catch (cause) {
+          if (workIdRef.current !== sessionId) return
+          setShareError(errorText(cause))
+        } finally {
+          setShareBusy(false)
+        }
+      }
+
+      React.useEffect(() => {
+        if (workId === undefined) return undefined
+        let cancelled = false
+        const load = async () => {
+          try {
+            const value = await runCommand(commandsRef.current, workId, '/collab share {"action":"list"}')
+            if (cancelled || workIdRef.current !== workId) return
+            const rows = shareRowsOf(value)
+            setShares(rows === null ? [] : rows)
+            setShareError(rows === null ? t('shareUnavailable') : null)
+          } catch {
+            if (cancelled || workIdRef.current !== workId) return
+            setShares([])
+            setShareError(t('shareUnavailable'))
+          }
+        }
+        void load()
+        return () => {
+          cancelled = true
+        }
+      }, [workId])
 
       const links = board !== null && Array.isArray(board.links) ? board.links : []
       const messageLang = board !== null && board.language === 'en' ? 'en' : 'zh'
@@ -2689,6 +2852,93 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', style: S.secondary, onClick: () => setShowRelay(true) }, t('summaryExpand')),
         ),
       )
+
+      /** Share rows for the shared-conversation card; every missing field degrades to unknown. */
+      const shareRows = Array.isArray(shares) ? shares : []
+      // The host speaks view|write; read|send are kept as aliases for older payloads.
+      const shareModeText = (value) => {
+        if (value === 'view' || value === 'read') return t('shareModeRead')
+        if (value === 'write' || value === 'send') return t('shareModeSend')
+        return t('relayUnknown')
+      }
+      const shareExpiryText = (value) => {
+        const ms = typeof value === 'number' && Number.isFinite(value)
+          ? value
+          : typeof value === 'string' && value !== '' ? Date.parse(value) : Number.NaN
+        return t('shareExpires', { time: Number.isFinite(ms) ? new Date(ms).toLocaleString() : t('relayUnknown') })
+      }
+      const shareViewersText = (value) => t('shareViewers', { count: Number.isFinite(value) ? value : t('relayUnknown') })
+      const shareCard = role === 'worker' ? null : h('div', { style: S.card },
+        cardHeadView(t('shareTitle')),
+        h('div', { style: S.row },
+          h('label', { style: { ...S.label, flex: 1, minWidth: 120 } }, t('shareModeLabel'),
+            h('select', {
+              style: S.input,
+              value: shareMode,
+              disabled: shareBusy,
+              onChange: (event) => setShareMode(event.target.value),
+            },
+            h('option', { value: 'read' }, t('shareModeRead')),
+            h('option', { value: 'send' }, t('shareModeSend')))),
+          h('label', { style: { ...S.label, flex: 1, minWidth: 120 } }, t('shareTtlLabel'),
+            h('select', {
+              style: S.input,
+              value: shareTtl,
+              disabled: shareBusy,
+              onChange: (event) => setShareTtl(event.target.value),
+            },
+            h('option', { value: '1h' }, t('shareTtl1h')),
+            h('option', { value: '24h' }, t('shareTtl24h')),
+            h('option', { value: '7d' }, t('shareTtl7d')))),
+        ),
+        h('div', { style: S.row },
+          h('button', {
+            type: 'button',
+            style: S.primary,
+            disabled: shareBusy || workId === undefined,
+            onClick: () => void shareStart(),
+          }, t('shareNew')),
+        ),
+        shareUrl === ''
+          ? null
+          : h('div', { style: S.row },
+            h('code', { style: { ...S.mono, fontSize: 12 } }, shareUrl),
+            h('button', { type: 'button', style: S.secondary, onClick: () => void copyShareUrl(shareUrl) }, t('shareCopy'))),
+        shareError !== null ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-warn-primary)' } }, shareError) : null,
+        shareMessage !== null ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-success-primary)' } }, shareMessage) : null,
+        shareRows.length === 0
+          ? h('p', { style: S.emptyHint }, t('shareEmpty'))
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+            shareRows.map((row, index) => {
+              const safe = row !== null && typeof row === 'object' ? row : {}
+              const id = typeof safe.id === 'string' ? safe.id : typeof safe.shareId === 'string' ? safe.shareId : ''
+              const url = typeof safe.url === 'string' ? safe.url : ''
+              const mode = typeof safe.mode === 'string' ? safe.mode : ''
+              return h('div', { key: id === '' ? String(index) : id, style: S.worker },
+                h('div', { style: S.workerMain },
+                  h('div', { style: S.workerName }, typeof safe.title === 'string' && safe.title !== '' ? safe.title : t('relayUnknown')),
+                  h('div', { style: S.muted }, `${shareExpiryText(safe.expiresAt)} · ${shareViewersText(safe.viewers)}`),
+                  url === '' ? null : h('div', { style: S.mono }, url),
+                ),
+                h('div', { style: S.row },
+                  h('span', { style: S.badge }, shareModeText(mode)),
+                  h('button', {
+                    type: 'button',
+                    style: S.secondary,
+                    disabled: shareBusy || url === '',
+                    onClick: () => void copyShareUrl(url),
+                  }, t('shareCopy')),
+                  h('button', {
+                    type: 'button',
+                    style: S.danger,
+                    disabled: shareBusy || id === '',
+                    onClick: () => void shareStop(id),
+                  }, t('shareStop')),
+                ),
+              )
+            })),
+      )
+
       const boardSummary = h('div', { style: S.card },
         cardHeadView(t('boardTitle'), undefined, [boardCountsView, boardFreshness]),
         h('div', { style: S.row },
@@ -2850,6 +3100,7 @@ window.__ModuleLoader__.load({
         sectionTitleView(workTitle === undefined ? t('currentTitle') : `${t('currentTitle')} · ${workTitle}`),
         currentCard,
         showRelay ? relayCard : relaySummary,
+        shareCard,
         stageCard,
         queueCard,
         showBoard ? boardCard : boardSummary,

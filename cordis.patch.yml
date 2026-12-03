@@ -22,3 +22,6 @@
         deviceName: ''
         relayMode: 'off'
         ntfyIdlePollMs: 10000
+        sharePort: 0
+        shareTtlMinutes: 1440
+        shareMaxEvents: 500

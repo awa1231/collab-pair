@@ -2,8 +2,8 @@
 // Inspect what `npm pack --dry-run --json` would publish and assert the
 // manifest. This never creates a tarball and never talks to the registry.
 //
-// PM decision for 1.7.0: accept 11 entries = 10 content files + package.json.
-// Keep icon.svg and CHANGELOG.md; do not shrink the payload just to reach 10.
+// PM decision for 1.10.0: accept 12 entries = 11 content files + package.json.
+// viewer.html is the shared-conversation viewer; keep icon.svg and CHANGELOG.md.
 //
 // Usage: node scripts/check-pack.mjs
 // Env:   COLLAB_PACK_DIR=/path/to/package (defaults to publish/, then source/)
@@ -67,7 +67,7 @@ const content = files.filter((file) => file !== 'package.json')
 const pkg = JSON.parse(readFileSync(join(packDir, 'package.json'), 'utf8'))
 const problems = []
 
-const CONTENT_EXPECTED = 10
+const CONTENT_EXPECTED = 11
 const TOTAL_EXPECTED = CONTENT_EXPECTED + 1 // package.json
 const EXPECTED_CONTENT = [
   'CHANGELOG.md',
@@ -80,6 +80,7 @@ const EXPECTED_CONTENT = [
   'index.js',
   'locale/en.json',
   'locale/zh.json',
+  'viewer.html',
 ].sort()
 
 if (files.length !== TOTAL_EXPECTED) {
@@ -95,7 +96,7 @@ const actualContent = [...content].sort()
 if (JSON.stringify(actualContent) !== JSON.stringify(EXPECTED_CONTENT)) {
   problems.push(`content file set mismatch; expected ${JSON.stringify(EXPECTED_CONTENT)}, got ${JSON.stringify(actualContent)}`)
 }
-for (const required of ['hub.js', 'LICENSE', 'CHANGELOG.md']) {
+for (const required of ['hub.js', 'LICENSE', 'CHANGELOG.md', 'viewer.html']) {
   if (!content.includes(required)) problems.push(`missing required file: ${required}`)
 }
 if (files.some((file) => file.endsWith('.tgz'))) {
@@ -121,4 +122,4 @@ if (problems.length > 0) {
 console.log(`check-pack: OK ${files.length} entries = ${content.length} content files + package.json`)
 console.log('check-pack: entries:')
 for (const file of files) console.log(`  ${file}`)
-console.log('check-pack: required files present (hub.js, LICENSE, CHANGELOG.md); no *.tgz')
+console.log('check-pack: required files present (hub.js, LICENSE, CHANGELOG.md, viewer.html); no *.tgz')
