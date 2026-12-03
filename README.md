@@ -180,6 +180,15 @@ Share one conversation as a web page; the viewer needs no account.
 - **Lifetime:** each share has a TTL (minimum 5 minutes) and keeps the latest 500 events; expired, unknown, or wrong-token links return 404.
 - **Security:** the link is the credential. LAN links use plain HTTP; for access outside the LAN put the URL behind an HTTPS tunnel and treat it as a secret.
 
+### Share with a paired device
+
+Once two devices are paired (pairing code / relay), each side announces its active shares through `share:announce` when pairing is established, on start/stop, and every 60 s. The share panel then has two sections: shares on this device and shares from the paired device.
+
+- Click a paired share to open it inside the plugin's embedded viewer; a write-mode share can send replies there. Local `remoteList` / `remoteRead` / `remoteSend` actions expose the same data to the model.
+- The announce carries metadata plus the share `url` and `token`; the receiver stores them in local state, so only paired devices can see/open them. Announcements from unpaired devices are ignored.
+- **Reachability limit:** only the list is relayed. Opening and streaming content goes directly over HTTP to the peer. Across networks without a tunnel/NAT path you can still see the list, but opening the share fails as unreachable — use the same LAN or an HTTPS tunnel.
+- Read-only shares cannot send; `remoteSend` returns `read-only`. Unknown/expired shares return `expired`; timeouts and peer HTTP 5xx return `unreachable` instead of hanging.
+
 ## Stage queue
 
 A human can pre-write several large stages for one worker; finishing one dispatches the next automatically.
@@ -528,6 +537,15 @@ collab_dispatch({ worker: "前端", task: "…" })
 - **HTTP**：`GET /s/:id?t=…` 返回 `viewer.html`；`GET /s/:id/events?t=…&since=…` 增量拉取（无新消息时长轮询最多 20 秒）；`POST /s/:id/send` 接收 `{text}`。
 - **有效期**：每个分享有 TTL（最短 5 分钟），只保留最近 500 条事件；过期、未知或 token 错误都返回 404。
 - **安全**：链接就是凭据。局域网内是明文 HTTP；要从公网访问，请放在 HTTPS 隧道后，并把链接当作秘密。
+
+### 与已配对设备共享
+
+两台设备完成配对（配对码/中继）后，双方会在配对建立、分享 start/stop，以及每 60 秒心跳时通过 `share:announce` 广播自己的分享。设置页的分享面板会分成两段：本机分享、已配对设备的分享。
+
+- 点开对方分享会在插件内嵌视图里打开；可写分享可以直接回话。模型侧对应 `remoteList` / `remoteRead` / `remoteSend` 三个动作。
+- announce 携带分享元数据、`url` 和 `token`，接收方存在本地 state；只接受**已配对设备**的 announce，未配对来源会被忽略。
+- **可达性限制**：中继只传列表，打开和内容流是直接走 HTTP 到对方。跨网络且没有隧道/NAT 通路时，列表仍可见，但打开会报 `unreachable`；需要同局域网或 HTTPS 隧道。
+- 只读分享不能发送，`remoteSend` 返回 `read-only`；未知/过期分享返回 `expired`，超时和对端 HTTP 5xx 返回 `unreachable`，不会一直挂住。
 
 ## 阶段队列
 

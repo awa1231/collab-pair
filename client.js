@@ -7,6 +7,10 @@ window.__ModuleLoader__.load({
 
     /** A board snapshot older than this is surfaced as possibly stale. */
     const BOARD_STALE_MS = 60000
+    /** Remote share list refreshes this often while the settings page is open. */
+    const REMOTE_LIST_POLL_MS = 15000
+    /** The in-card remote conversation pulls increments this often while open. */
+    const REMOTE_VIEW_POLL_MS = 3000
 
     /** From this many consecutive relay failures on, the relay is shown as reconnecting. */
     const RELAY_FAILURE_THRESHOLD = 3
@@ -245,6 +249,20 @@ window.__ModuleLoader__.load({
         shareStopped: '共享已停止。',
         shareUnavailable: '共享服务不可用（当前版本没有 /collab share）。',
         shareNoUrl: '已创建，但没有返回链接。',
+        shareMineTitle: '我共享出去的',
+        shareRemoteTitle: '对方共享给我的（{device}）',
+        sharePeerHeading: '来自 {device}',
+        sharePeerEmpty: '对方还没有共享。',
+        shareUnreachable: '仅限局域网/当前不可达',
+        shareOpen: '打开',
+        shareRemoteViewTitle: '远端对话',
+        shareRemoteClose: '停止查看',
+        shareRemoteNoMessages: '还没有消息。',
+        shareRemotePlaceholder: '输入消息…',
+        shareRemoteSend: '发送',
+        shareRemoteReadOnly: '对方把这个共享设为只读，不能发送。',
+        shareRemoteUnreachable: '当前不可达（可能不在同一局域网）。',
+        shareRemoteSendFailed: '发送失败，输入已保留。',
         workerBarPending: '我是 {manager} 的员工 · 第 {round} 轮 · 等待本轮回报',
         workerBarLine: '我是 {manager} 的员工 · 第 {round} 轮 · 上次回报 {ago}',
         workerBarNoReport: '我是 {manager} 的员工 · 第 {round} 轮 · 还没有回报',
@@ -574,6 +592,20 @@ window.__ModuleLoader__.load({
         shareStopped: 'Share stopped.',
         shareUnavailable: 'Sharing is unavailable in this host build (no /collab share).',
         shareNoUrl: 'Created, but the host returned no link.',
+        shareMineTitle: 'Shared by me',
+        shareRemoteTitle: 'Shared with me ({device})',
+        sharePeerHeading: 'From {device}',
+        sharePeerEmpty: 'The other device has not shared anything yet.',
+        shareUnreachable: 'LAN only / unreachable right now',
+        shareOpen: 'Open',
+        shareRemoteViewTitle: 'Remote conversation',
+        shareRemoteClose: 'Stop viewing',
+        shareRemoteNoMessages: 'No messages yet.',
+        shareRemotePlaceholder: 'Type a message…',
+        shareRemoteSend: 'Send',
+        shareRemoteReadOnly: 'This share is read-only; sending is disabled.',
+        shareRemoteUnreachable: 'Unreachable right now (maybe not on this LAN).',
+        shareRemoteSendFailed: 'Send failed; your text is kept.',
         workerBarPending: 'Worker under {manager} · round {round} · waiting for this round',
         workerBarLine: 'Worker under {manager} · round {round} · last report {ago}',
         workerBarNoReport: 'Worker under {manager} · round {round} · no report yet',
@@ -723,6 +755,11 @@ window.__ModuleLoader__.load({
       danger: { padding: '6px 12px', borderRadius: 8, border: '1px solid var(--dsw-alias-state-error-primary)', background: 'transparent', color: 'var(--dsw-alias-state-error-primary)', fontSize: 12, cursor: 'pointer' },
       badge: { display: 'inline-flex', alignItems: 'center', padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600, background: 'var(--dsw-alias-bg-layer-2)', whiteSpace: 'nowrap' },
       mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all' },
+      chatRowUser: { display: 'flex', justifyContent: 'flex-end' },
+      chatRowPeer: { display: 'flex', justifyContent: 'flex-start' },
+      chatUser: { maxWidth: '78%', padding: '6px 10px', borderRadius: 10, whiteSpace: 'pre-wrap', background: 'var(--dsw-alias-brand-primary)', color: '#fff' },
+      chatPeer: { maxWidth: '78%', padding: '6px 10px', borderRadius: 10, whiteSpace: 'pre-wrap', background: 'var(--dsw-alias-bg-layer-2)' },
+      chatTool: { maxWidth: '78%', padding: '2px 10px', borderRadius: 4, fontSize: 12, opacity: 0.75, whiteSpace: 'pre-wrap', borderLeft: '3px solid var(--dsw-alias-border-l2)' },
       pairCode: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 22, fontWeight: 600, letterSpacing: 2, padding: '6px 10px', borderRadius: 8, background: 'var(--dsw-alias-bg-base)', border: '1px solid var(--dsw-alias-border-l1)' },
       muted: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 },
       notice: { fontSize: 12, whiteSpace: 'pre-wrap', margin: 0 },
@@ -847,6 +884,16 @@ window.__ModuleLoader__.load({
       const [shareUrl, setShareUrl] = React.useState('')
       const [shareMessage, setShareMessage] = React.useState(null)
       const [shareError, setShareError] = React.useState(null)
+      const [remotePeers, setRemotePeers] = React.useState(null)
+      const [remoteOpenId, setRemoteOpenId] = React.useState('')
+      const [remoteEvents, setRemoteEvents] = React.useState([])
+      const [remoteMode, setRemoteMode] = React.useState('')
+      const [remoteDraft, setRemoteDraft] = React.useState('')
+      const [remoteBusy, setRemoteBusy] = React.useState(false)
+      const [remoteError, setRemoteError] = React.useState(null)
+      const remoteNextRef = React.useRef(0)
+      const remoteSeenRef = React.useRef(null)
+      const remoteRefreshRef = React.useRef(null)
       const commandsRef = React.useRef(commands)
       commandsRef.current = commands
       const workIdRef = React.useRef(workId)
@@ -982,6 +1029,7 @@ window.__ModuleLoader__.load({
           if (relay !== null && relay.mode !== 'off') await loadAliases(workId).catch(() => undefined)
           await readPairStatus(workId).catch(() => undefined)
           await readShares(workId).catch(() => undefined)
+          await readRemoteShares(workId).catch(() => undefined)
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause))
         } finally {
@@ -1670,6 +1718,114 @@ window.__ModuleLoader__.load({
           cancelled = true
         }
       }, [workId])
+
+      // ------------------------------------------- remote (peer) shares + in-card view
+      /** Tolerant reader for {ok, peers:[{device,deviceName,shares:[...]}]}. */
+      const remotePeersOf = (value) => {
+        if (value === null || typeof value !== 'object') return null
+        if (Array.isArray(value.peers)) return value.peers
+        if (Array.isArray(value.devices)) return value.devices
+        return null
+      }
+
+      const readRemoteShares = async (sessionId) => {
+        try {
+          const value = await runCommand(commandsRef.current, sessionId, '/collab share {"action":"remoteList"}')
+          if (workIdRef.current !== sessionId) return
+          const peers = remotePeersOf(value)
+          setRemotePeers(peers === null ? [] : peers)
+        } catch {
+          if (workIdRef.current === sessionId) setRemotePeers([])
+        }
+      }
+
+      const remoteSendErrorText = (value) => {
+        const code = value !== null && typeof value === 'object' && typeof value.error === 'string' ? value.error : ''
+        if (code === 'read-only') return t('shareRemoteReadOnly')
+        if (code === 'unreachable') return t('shareRemoteUnreachable')
+        return code === '' ? t('shareRemoteSendFailed') : `${t('shareRemoteSendFailed')} (${code})`
+      }
+
+      const sendRemoteShare = async () => {
+        const text = remoteDraft.trim()
+        if (text === '' || remoteOpenId === '' || workId === undefined) return
+        const sessionId = workId
+        setRemoteBusy(true)
+        setRemoteError(null)
+        try {
+          const line = `/collab share ${JSON.stringify({ action: 'remoteSend', id: remoteOpenId, text })}`
+          const value = await runCommand(commandsRef.current, sessionId, line)
+          if (workIdRef.current !== sessionId) return
+          if (value !== null && typeof value === 'object' && value.ok === false) {
+            // Keep the draft: the person should not have to retype it.
+            setRemoteError(remoteSendErrorText(value))
+            return
+          }
+          setRemoteDraft('')
+          if (remoteRefreshRef.current !== null) remoteRefreshRef.current()
+        } catch (cause) {
+          if (workIdRef.current !== sessionId) return
+          setRemoteError(errorText(cause))
+        } finally {
+          setRemoteBusy(false)
+        }
+      }
+
+      React.useEffect(() => {
+        if (remoteOpenId === '' || workId === undefined) {
+          remoteRefreshRef.current = null
+          return undefined
+        }
+        const sessionId = workId
+        let cancelled = false
+        let timer = null
+        remoteNextRef.current = 0
+        remoteSeenRef.current = new Set()
+        setRemoteEvents([])
+        setRemoteMode('')
+        setRemoteError(null)
+        const load = async () => {
+          try {
+            const line = `/collab share ${JSON.stringify({ action: 'remoteRead', id: remoteOpenId, since: remoteNextRef.current })}`
+            const value = await runCommand(commandsRef.current, sessionId, line)
+            if (cancelled || workIdRef.current !== sessionId) return
+            const rows = value !== null && typeof value === 'object' && Array.isArray(value.events) ? value.events : []
+            const fresh = []
+            for (const row of rows) {
+              const key = row !== null && typeof row === 'object' && row.seq !== undefined ? String(row.seq) : ''
+              if (key !== '') {
+                if (remoteSeenRef.current !== null && remoteSeenRef.current.has(key)) continue
+                if (remoteSeenRef.current !== null) remoteSeenRef.current.add(key)
+              }
+              fresh.push(row)
+            }
+            if (fresh.length > 0) setRemoteEvents((prev) => [...prev, ...fresh])
+            if (value !== null && typeof value === 'object' && typeof value.next === 'number' && Number.isFinite(value.next)) {
+              remoteNextRef.current = value.next
+            }
+            if (value !== null && typeof value === 'object' && typeof value.mode === 'string') setRemoteMode(value.mode)
+          } catch (cause) {
+            if (cancelled || workIdRef.current !== sessionId) return
+            setRemoteError(errorText(cause))
+          }
+        }
+        remoteRefreshRef.current = () => void load()
+        const schedule = () => {
+          timer = setTimeout(async () => {
+            if (cancelled) return
+            await load()
+            if (!cancelled) schedule()
+          }, REMOTE_VIEW_POLL_MS)
+        }
+        void load().then(() => {
+          if (!cancelled) schedule()
+        })
+        return () => {
+          cancelled = true
+          remoteRefreshRef.current = null
+          if (timer !== null) clearTimeout(timer)
+        }
+      }, [remoteOpenId, workId])
 
       const links = board !== null && Array.isArray(board.links) ? board.links : []
       const messageLang = board !== null && board.language === 'en' ? 'en' : 'zh'
@@ -2853,6 +3009,24 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // The peer share list only refreshes while the advanced page is open, the pair is live and
+      // no remote conversation is open (that view has its own 3s incremental read).
+      React.useEffect(() => {
+        if (workId === undefined || simpleMode || !pairPaired || remoteOpenId !== '') return undefined
+        const sessionId = workId
+        let cancelled = false
+        let timer = null
+        const run = async () => {
+          await readRemoteShares(sessionId)
+          if (!cancelled) timer = setTimeout(run, REMOTE_LIST_POLL_MS)
+        }
+        void run()
+        return () => {
+          cancelled = true
+          if (timer !== null) clearTimeout(timer)
+        }
+      }, [workId, simpleMode, pairPaired, remoteOpenId])
+
       /** Share rows for the shared-conversation card; every missing field degrades to unknown. */
       const shareRows = Array.isArray(shares) ? shares : []
       // The host speaks view|write; read|send are kept as aliases for older payloads.
@@ -2868,8 +3042,51 @@ window.__ModuleLoader__.load({
         return t('shareExpires', { time: Number.isFinite(ms) ? new Date(ms).toLocaleString() : t('relayUnknown') })
       }
       const shareViewersText = (value) => t('shareViewers', { count: Number.isFinite(value) ? value : t('relayUnknown') })
+      /** Flatten {peers:[{deviceName,shares:[...]}]} into rows while keeping the device name. */
+      const remoteItems = []
+      for (const peer of Array.isArray(remotePeers) ? remotePeers : []) {
+        if (peer === null || typeof peer !== 'object') continue
+        const device = typeof peer.deviceName === 'string' && peer.deviceName !== ''
+          ? peer.deviceName
+          : typeof peer.device === 'string' ? peer.device : ''
+        for (const share of Array.isArray(peer.shares) ? peer.shares : []) {
+          if (share === null || typeof share !== 'object') continue
+          remoteItems.push({ device, share })
+        }
+      }
+      const remoteDevices = []
+      for (const item of remoteItems) {
+        if (item.device !== '' && remoteDevices.indexOf(item.device) < 0) remoteDevices.push(item.device)
+      }
+      const remoteDeviceName = pairPeerDeviceName !== ''
+        ? pairPeerDeviceName
+        : remoteDevices.length > 0 ? remoteDevices[0] : t('relayUnknown')
+      const remoteOpenTitle = (() => {
+        for (const item of remoteItems) {
+          if (typeof item.share.id === 'string' && item.share.id === remoteOpenId) {
+            return typeof item.share.title === 'string' && item.share.title !== '' ? item.share.title : t('relayUnknown')
+          }
+        }
+        return ''
+      })()
+      const remoteCanSend = remoteMode === 'write' || remoteMode === 'send'
+      const remoteChatRole = (row) => {
+        const role = row !== null && typeof row === 'object' && typeof row.role === 'string' ? row.role : ''
+        if (role === 'user') return 'user'
+        if (role === 'tool' || role === 'system') return 'tool'
+        return 'assistant'
+      }
+      const remoteChatRow = (row, index) => {
+        const role = remoteChatRole(row)
+        const text = row !== null && typeof row === 'object' && typeof row.text === 'string' ? row.text : ''
+        const seqKey = row !== null && typeof row === 'object' && row.seq !== undefined ? String(row.seq) : String(index)
+        return h('div', { key: `${seqKey}-${role}`, style: role === 'user' ? S.chatRowUser : S.chatRowPeer },
+          h('div', { style: role === 'user' ? S.chatUser : role === 'tool' ? S.chatTool : S.chatPeer }, text))
+      }
+
       const shareCard = role === 'worker' ? null : h('div', { style: S.card },
         cardHeadView(t('shareTitle')),
+        h('h4', { style: S.cardTitle }, t('shareMineTitle')),
         h('div', { style: S.row },
           h('label', { style: { ...S.label, flex: 1, minWidth: 120 } }, t('shareModeLabel'),
             h('select', {
@@ -2937,6 +3154,80 @@ window.__ModuleLoader__.load({
                 ),
               )
             })),
+        pairPaired
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+            h('h4', { style: S.cardTitle }, t('shareRemoteTitle', { device: remoteDeviceName })),
+            remoteItems.length === 0
+              ? h('p', { style: S.emptyHint }, t('sharePeerEmpty'))
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                remoteItems.map((item, index) => {
+                  const share = item.share
+                  const id = typeof share.id === 'string' ? share.id : ''
+                  const title = typeof share.title === 'string' && share.title !== '' ? share.title : t('relayUnknown')
+                  const mode = typeof share.mode === 'string' ? share.mode : ''
+                  const showDevice = remoteDevices.length > 1 && item.device !== ''
+                    && (index === 0 || remoteItems[index - 1].device !== item.device)
+                  return h('div', { key: id === '' ? `remote-${index}` : id, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                    showDevice ? h('div', { style: S.muted }, t('sharePeerHeading', { device: item.device })) : null,
+                    h('div', { style: S.worker },
+                    h('div', { style: S.workerMain },
+                      h('div', { style: S.workerName }, title),
+                      h('div', { style: S.muted }, `${shareModeText(mode)} · ${shareExpiryText(share.expiresAt)}`),
+                      share.reachable === false
+                        ? h('div', { style: { ...S.muted, opacity: 0.6 } }, t('shareUnreachable'))
+                        : null,
+                    ),
+                    h('div', { style: S.row },
+                      h('button', {
+                        type: 'button',
+                        style: S.secondary,
+                        disabled: id === '',
+                        onClick: () => {
+                          setRemoteError(null)
+                          setRemoteOpenId((prev) => (prev === id ? '' : id))
+                        },
+                      }, t('shareOpen')),
+                    ),
+                  ))
+                })),
+            remoteOpenId === ''
+              ? null
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 10, border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 10 } },
+                h('div', { style: S.row },
+                  h('span', { style: S.badge }, t('shareRemoteViewTitle')),
+                  remoteOpenTitle === '' ? null : h('span', { style: S.muted }, remoteOpenTitle),
+                  h('button', {
+                    type: 'button',
+                    style: S.secondary,
+                    onClick: () => setRemoteOpenId(''),
+                  }, t('shareRemoteClose')),
+                ),
+                remoteEvents.length === 0
+                  ? h('p', { style: S.emptyHint }, t('shareRemoteNoMessages'))
+                  : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 300, overflowY: 'auto' } },
+                    remoteEvents.map(remoteChatRow)),
+                remoteError !== null
+                  ? h('p', { style: { ...S.notice, color: 'var(--dsw-alias-state-error-primary)' } }, remoteError)
+                  : null,
+                remoteCanSend
+                  ? h('div', { style: S.row },
+                    h('input', {
+                      style: { ...S.input, flex: 1, minWidth: 160 },
+                      value: remoteDraft,
+                      placeholder: t('shareRemotePlaceholder'),
+                      disabled: remoteBusy,
+                      onChange: (event) => setRemoteDraft(event.target.value),
+                    }),
+                    h('button', {
+                      type: 'button',
+                      style: S.primary,
+                      disabled: remoteBusy || remoteDraft.trim() === '',
+                      onClick: () => void sendRemoteShare(),
+                    }, t('shareRemoteSend')))
+                  : h('p', { style: S.hint }, t('shareRemoteReadOnly')),
+              ),
+          )
+          : null,
       )
 
       const boardSummary = h('div', { style: S.card },

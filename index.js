@@ -63,13 +63,14 @@ const NTFY_MAX_WAIT_MS = 120000
 const SHARE_TTL_MINUTES = 1440
 const SHARE_MAX_EVENTS = 500
 const SHARE_POLL_MS = 20000
+const SHARE_REMOTE_READ_WAIT_MS = 5000
 const SHARE_SEND_RATE_MAX = 30
 const SHARE_SEND_RATE_WINDOW_MS = 60000
 const SHARE_VIEWER_PATH = fileURLToPath(new URL('./viewer.html', import.meta.url))
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.10.0'
+const ENGINE = 'collab-pair/1.11.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
@@ -1048,6 +1049,9 @@ export function apply(ctx, rawConfig) {
   let shareServer = null
   let shareServerPort = 0
   let shareCleanupTimer
+  let shareAnnounceTimer
+  const remoteShares = new Map()
+  let remoteSharesUpdatedAt = 0
   let remoteLoopActive = false
   const queues = new Map()
   let remoteCursor = 0
@@ -1107,6 +1111,7 @@ export function apply(ctx, rawConfig) {
     if (watchdogTimer !== undefined) clearInterval(watchdogTimer)
     if (presenceTimer !== undefined) clearInterval(presenceTimer)
     if (shareCleanupTimer !== undefined) clearInterval(shareCleanupTimer)
+    if (shareAnnounceTimer !== undefined) clearInterval(shareAnnounceTimer)
     for (const timer of outboxTimers.values()) clearTimeout(timer)
     outboxTimers.clear()
     if (remoteOutboxTimer !== undefined) clearTimeout(remoteOutboxTimer)
@@ -1124,6 +1129,12 @@ export function apply(ctx, rawConfig) {
     if (shares.size === 0) void stopShareServer()
   }, 30000)
   if (typeof shareCleanupTimer.unref === 'function') shareCleanupTimer.unref()
+  shareAnnounceTimer = setInterval(() => {
+    if (!alive) return
+    purgeExpiredRemoteShares()
+    void sendShareAnnounce()
+  }, 60000)
+  if (typeof shareAnnounceTimer.unref === 'function') shareAnnounceTimer.unref()
   setTimeout(() => { void recoverPendingLinks() }, 5000)
   setTimeout(() => { if (alive) void recoverRemoteInbound() }, 5500)
   setTimeout(() => { void backfillProjects() }, 3000)
@@ -1337,6 +1348,10 @@ export function apply(ctx, rawConfig) {
           if (remoteInbound.size !== rawCount) remoteInboundDirty = true
         }
         if (key === 'pair') pairState = normalizePairState(value)
+        if (key === 'remote_shares') {
+          adoptRemoteShares(value)
+          if (remoteShares.size === 0) await domain.table('state').delete(key).catch(() => undefined)
+        }
         if (typeof key === 'string' && key.startsWith('share:')) {
           const share = normalizeShareRecord(value)
           if (share === undefined || share.expiresAt <= Date.now()) {
@@ -2008,6 +2023,7 @@ export function apply(ctx, rawConfig) {
     await persistPairState()
     await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
     void sendPairPresence()
+    void sendShareAnnounce()
     return {
       ok: true,
       code: generated.code,
@@ -2111,6 +2127,7 @@ export function apply(ctx, rawConfig) {
     await persistPairState()
     await applyPairRelayConfig({ mode: 'hub', hubUrl: `http://127.0.0.1:${newHub.port}`, room: derived.room, token: derived.token })
     void sendPairPresence()
+    void sendShareAnnounce()
     return {
       ok: true,
       code: generated.code,
@@ -2166,7 +2183,9 @@ export function apply(ctx, rawConfig) {
           }
           await persistPairState()
           await applyPairRelayConfig({ mode: 'hub', hubUrl, room: derived.room, token: derived.token })
-          void sendPairPresence()
+          // Presence first so the peer knows this device before the announce lands.
+          await sendPairPresence()
+          await sendShareAnnounce()
           return { ok: true, state: 'connected', peer: discovered.peer, room: derived.room, transport: 'lan' }
         }
         if (mode === 'lan') {
@@ -2205,7 +2224,8 @@ export function apply(ctx, rawConfig) {
     }
     await persistPairState()
     await applyPairRelayConfig({ mode: 'ntfy', hubUrl: '', room: derived.room, token: derived.token })
-    void sendPairPresence()
+    await sendPairPresence()
+    await sendShareAnnounce()
     return {
       ok: true,
       state: 'connected',
@@ -2243,6 +2263,7 @@ export function apply(ctx, rawConfig) {
     }
     await stopPairInfrastructure()
     pairState = null
+    await clearRemoteShares()
     await persistPairState()
     await applyPairRelayConfig({ mode: 'off', hubUrl: '', room: 'default', token: '' })
     return { ok: true, state: 'unpaired' }
@@ -2292,6 +2313,7 @@ export function apply(ctx, rawConfig) {
         await applyPairRelayConfig({ mode: 'hub', hubUrl: expectedUrl, room: derived.room, token: derived.token })
       }
       void sendPairPresence()
+      void sendShareAnnounce()
     } catch (error) {
       ctx.logger.warn(`collab-pair: restoring the embedded hub failed: ${String(error)}`)
     }
@@ -2329,6 +2351,7 @@ export function apply(ctx, rawConfig) {
       title: typeof value.title === 'string' && value.title !== '' ? value.title : value.sessionId,
       createdAt: value.createdAt,
       expiresAt: value.expiresAt,
+      updatedAt: Number.isFinite(value.updatedAt) ? value.updatedAt : value.createdAt,
       seq: Number.isSafeInteger(value.seq) && value.seq >= lastSeq ? value.seq : lastSeq,
       backfill: value.backfill === true,
       host: normalizeIPv4(value.host),
@@ -2347,6 +2370,7 @@ export function apply(ctx, rawConfig) {
       title: share.title,
       createdAt: share.createdAt,
       expiresAt: share.expiresAt,
+      updatedAt: share.updatedAt,
       seq: share.seq,
       backfill: share.backfill,
       host: share.host,
@@ -2462,7 +2486,10 @@ export function apply(ctx, rawConfig) {
       removed = true
       ctx.logger.info(`collab-pair: share ${id} expired`)
     }
-    if (removed && shares.size === 0) void stopShareServer()
+    if (removed) {
+      void sendShareAnnounce()
+      if (shares.size === 0) void stopShareServer()
+    }
   }
 
   function shareUrl(share) {
@@ -2521,6 +2548,7 @@ export function apply(ctx, rawConfig) {
       title: clip(title, 200),
       createdAt: now,
       expiresAt: now + ttl * 60000,
+      updatedAt: now,
       seq: 0,
       backfill: history.available,
       host: resolved.host,
@@ -2534,6 +2562,7 @@ export function apply(ctx, rawConfig) {
     }
     shares.set(share.id, share)
     await persistShareRecord(share)
+    void sendShareAnnounce()
     return {
       ok: true,
       share: {
@@ -2564,6 +2593,7 @@ export function apply(ctx, rawConfig) {
       ctx.logger.info(`collab-pair: share ${share.id} stopped`)
     }
     if (shares.size === 0) await stopShareServer()
+    void sendShareAnnounce()
     return { ok: true, stopped: targets.map((share) => share.id) }
   }
 
@@ -2584,9 +2614,363 @@ export function apply(ctx, rawConfig) {
       }
       const port = await ensureShareServer()
       ctx.logger.info(`collab-pair: restored ${shares.size} share(s) on port ${port}`)
+      void sendShareAnnounce()
     } catch (error) {
       ctx.logger.warn(`collab-pair: restoring shares failed: ${String(error)}`)
     }
+  }
+
+  // ------------------------------------------------------------ remote shares
+
+  function remoteTimestamp(value) {
+    if (Number.isFinite(value)) return value
+    if (typeof value === 'string' && value !== '') {
+      const parsed = Date.parse(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
+    return 0
+  }
+
+  function normalizeRemoteShareEntry(entry) {
+    if (entry === null || typeof entry !== 'object') return undefined
+    const id = typeof entry.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(entry.id) ? entry.id : ''
+    if (id === '' || typeof entry.token !== 'string' || entry.token === '') return undefined
+    if (entry.mode !== 'view' && entry.mode !== 'write') return undefined
+    let url
+    try {
+      url = new URL(typeof entry.url === 'string' ? entry.url : '')
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+    } catch {
+      return undefined
+    }
+    const expiresAt = remoteTimestamp(entry.expiresAt)
+    if (expiresAt <= Date.now()) return undefined
+    return {
+      id,
+      title: typeof entry.title === 'string' ? clip(entry.title, 200) : id,
+      mode: entry.mode,
+      url: url.toString().replace(/\/+$/, ''),
+      token: entry.token,
+      expiresAt,
+      updatedAt: remoteTimestamp(entry.updatedAt) || Date.now(),
+      reachable: entry.reachable === true,
+    }
+  }
+
+  /** Restore the persisted peer/share directory from remote state. */
+  function adoptRemoteShares(value) {
+    if (value === null || typeof value !== 'object') return
+    const items = Array.isArray(value.items)
+      ? value.items
+      : (value.items !== null && typeof value.items === 'object' ? Object.values(value.items) : [])
+    remoteShares.clear()
+    for (const peerValue of items) {
+      if (peerValue === null || typeof peerValue !== 'object') continue
+      const device = typeof peerValue.device === 'string' ? peerValue.device : ''
+      if (device === '') continue
+      const sharesById = new Map()
+      for (const raw of Array.isArray(peerValue.shares) ? peerValue.shares : []) {
+        const entry = normalizeRemoteShareEntry(raw)
+        if (entry !== undefined) sharesById.set(entry.id, entry)
+      }
+      if (sharesById.size === 0) continue
+      remoteShares.set(device, {
+        device,
+        deviceName: typeof peerValue.deviceName === 'string' && peerValue.deviceName !== '' ? peerValue.deviceName : device,
+        updatedAt: remoteTimestamp(peerValue.updatedAt),
+        shares: sharesById,
+      })
+    }
+    remoteSharesUpdatedAt = remoteTimestamp(value.updatedAt)
+  }
+
+  function serializeRemoteShares() {
+    return {
+      updatedAt: remoteSharesUpdatedAt,
+      items: [...remoteShares.values()].map((peer) => ({
+        device: peer.device,
+        deviceName: peer.deviceName,
+        updatedAt: peer.updatedAt,
+        shares: [...peer.shares.values()],
+      })),
+    }
+  }
+
+  async function persistRemoteShares() {
+    const domain = await remoteReady.catch(() => undefined)
+    if (domain === undefined) return
+    try {
+      if (remoteShares.size === 0) await domain.table('state').delete('remote_shares')
+      else await domain.table('state').put('remote_shares', serializeRemoteShares())
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: persisting remote shares failed: ${String(error)}`)
+    }
+  }
+
+  function purgeExpiredRemoteShares() {
+    const now = Date.now()
+    let changed = false
+    for (const [device, peer] of [...remoteShares.entries()]) {
+      for (const [id, share] of [...peer.shares.entries()]) {
+        if (share.expiresAt > now) continue
+        peer.shares.delete(id)
+        changed = true
+      }
+      if (peer.shares.size === 0) {
+        remoteShares.delete(device)
+        changed = true
+      }
+    }
+    if (changed) {
+      remoteSharesUpdatedAt = now
+      void persistRemoteShares()
+    }
+    return changed
+  }
+
+  function isKnownPeerDevice(device) {
+    if (typeof device !== 'string' || device === '') return false
+    if (pairState?.peer?.deviceName === device) return true
+    if (pairState !== null && peerPresence.has(device)) return true
+    for (const link of links.values()) {
+      if (link.remote?.device === device) return true
+    }
+    return false
+  }
+
+  async function handleRemoteShareAnnounce(message) {
+    const device = message.from
+    if (!isKnownPeerDevice(device)) {
+      ctx.logger.warn(`collab-pair: dropping share:announce from unpaired device ${device}`)
+      return
+    }
+    const payload = message.payload ?? {}
+    const sharesById = new Map()
+    const previous = remoteShares.get(device)
+    for (const raw of Array.isArray(payload.shares) ? payload.shares.slice(0, 100) : []) {
+      const entry = normalizeRemoteShareEntry(raw)
+      if (entry === undefined) continue
+      const prior = previous?.shares.get(entry.id)
+      if (prior !== undefined && prior.url === entry.url && prior.token === entry.token) {
+        entry.reachable = prior.reachable
+      }
+      sharesById.set(entry.id, entry)
+    }
+    const now = Date.now()
+    if (sharesById.size === 0) remoteShares.delete(device)
+    else {
+      remoteShares.set(device, {
+        device,
+        deviceName: typeof payload.device === 'string' && payload.device !== '' ? payload.device : device,
+        updatedAt: now,
+        shares: sharesById,
+      })
+    }
+    remoteSharesUpdatedAt = now
+    await persistRemoteShares()
+  }
+
+  async function sendShareAnnounce() {
+    if (!alive || !relayConfigured()) return
+    const now = Date.now()
+    const active = [...shares.values()]
+      .filter((share) => share.expiresAt > now)
+      .map((share) => ({
+        id: share.id,
+        title: share.title,
+        mode: share.mode,
+        url: shareUrl(share),
+        token: share.token,
+        expiresAt: isoTime(share.expiresAt),
+        updatedAt: isoTime(share.updatedAt ?? share.createdAt),
+      }))
+    try {
+      await sendRemote('*', 'share:announce', { device: cfg.deviceName, shares: active })
+    } catch (error) {
+      // Never log the payload/token; one failed heartbeat is retried next minute.
+      ctx.logger.warn(`collab-pair: share announce failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  function findRemoteShare(id) {
+    if (typeof id !== 'string' || id === '') return undefined
+    for (const peer of remoteShares.values()) {
+      const share = peer.shares.get(id)
+      if (share !== undefined && share.expiresAt > Date.now()) return { peer, share }
+    }
+    return undefined
+  }
+
+  function markRemoteReachable(found, reachable) {
+    if (found.share.reachable === reachable) return
+    found.share.reachable = reachable
+    found.peer.updatedAt = Date.now()
+    remoteSharesUpdatedAt = found.peer.updatedAt
+    void persistRemoteShares()
+  }
+
+  function removeRemoteShare(found) {
+    found.peer.shares.delete(found.share.id)
+    if (found.peer.shares.size === 0) remoteShares.delete(found.peer.device)
+    remoteSharesUpdatedAt = Date.now()
+    void persistRemoteShares()
+  }
+
+  function remoteListAction() {
+    purgeExpiredRemoteShares()
+    const hasPairing = pairState !== null || [...links.values()].some((link) => link.remote !== undefined)
+    if (!hasPairing) {
+      return { ok: true, peers: [], updatedAt: remoteSharesUpdatedAt === 0 ? null : isoTime(remoteSharesUpdatedAt) }
+    }
+    const peers = [...remoteShares.values()]
+      .filter((peer) => peer.shares.size > 0)
+      .map((peer) => ({
+        device: peer.device,
+        deviceName: peer.deviceName,
+        shares: [...peer.shares.values()].map((share) => ({
+          id: share.id,
+          title: share.title,
+          mode: share.mode,
+          expiresAt: isoTime(share.expiresAt),
+          url: share.url,
+          reachable: share.reachable === true,
+        })),
+        updatedAt: isoTime(peer.updatedAt),
+      }))
+    return { ok: true, peers, updatedAt: remoteSharesUpdatedAt === 0 ? null : isoTime(remoteSharesUpdatedAt) }
+  }
+
+  function remoteEventsUrl(share, since) {
+    try {
+      const url = new URL(share.url)
+      url.pathname = `/s/${encodeURIComponent(share.id)}/events`
+      url.search = `?t=${encodeURIComponent(share.token)}&since=${since}&wait=${SHARE_REMOTE_READ_WAIT_MS}`
+      return url.toString()
+    } catch {
+      return ''
+    }
+  }
+
+  function remoteSendUrl(share) {
+    try {
+      const url = new URL(share.url)
+      url.pathname = `/s/${encodeURIComponent(share.id)}/send`
+      url.search = ''
+      return url.toString()
+    } catch {
+      return ''
+    }
+  }
+
+  async function remoteReadAction(id, sinceRaw) {
+    purgeExpiredRemoteShares()
+    const found = findRemoteShare(id)
+    if (found === undefined) return { ok: false, error: 'expired' }
+    const since = Number.isSafeInteger(Number(sinceRaw)) && Number(sinceRaw) > 0 ? Number(sinceRaw) : 0
+    const url = remoteEventsUrl(found.share, since)
+    if (url === '') {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    let response
+    try {
+      response = await fetch(url, {
+        headers: { accept: 'application/json' },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(8000),
+      })
+    } catch {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    if (response.status === 404) {
+      removeRemoteShare(found)
+      return { ok: false, error: 'expired' }
+    }
+    if (response.status === 401 || response.status === 403) {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'bad-token' }
+    }
+    let body
+    try {
+      body = await response.json()
+    } catch {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    if (!response.ok || body?.ok !== true) {
+      if (body?.error === 'closed' || body?.error === 'not-found' || body?.error === 'expired') {
+        removeRemoteShare(found)
+        return { ok: false, error: 'expired' }
+      }
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    markRemoteReachable(found, true)
+    const next = Number.isSafeInteger(body.next) ? body.next : since
+    return {
+      ok: true,
+      events: Array.isArray(body.events) ? body.events : [],
+      next,
+      mode: body.share?.mode === 'view' || body.share?.mode === 'write' ? body.share.mode : found.share.mode,
+    }
+  }
+
+  async function remoteSendAction(id, text) {
+    purgeExpiredRemoteShares()
+    const found = findRemoteShare(id)
+    if (found === undefined) return { ok: false, error: 'expired' }
+    if (found.share.mode === 'view') return { ok: false, error: 'read-only' }
+    const url = remoteSendUrl(found.share)
+    if (url === '') {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    const message = typeof text === 'string' ? text.trim() : ''
+    if (message === '') return { ok: false, error: 'unreachable' }
+    let response
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ t: found.share.token, text: message }),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(8000),
+      })
+    } catch {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    let body = null
+    try {
+      body = await response.json()
+    } catch {
+      body = null
+    }
+    if (response.status === 404) {
+      removeRemoteShare(found)
+      return { ok: false, error: 'expired' }
+    }
+    if (body?.error === 'read-only') {
+      markRemoteReachable(found, true)
+      return { ok: false, error: 'read-only' }
+    }
+    if (response.status === 403) {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    if (!response.ok || body?.ok !== true) {
+      markRemoteReachable(found, false)
+      return { ok: false, error: 'unreachable' }
+    }
+    markRemoteReachable(found, true)
+    return { ok: true }
+  }
+
+  async function clearRemoteShares() {
+    remoteShares.clear()
+    remoteSharesUpdatedAt = 0
+    await persistRemoteShares()
   }
 
   function shareTokenMatches(share, token) {
@@ -2620,7 +3004,7 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  function holdShareEvents(share, since, response) {
+  function holdShareEvents(share, since, response, waitMs = SHARE_POLL_MS) {
     const set = shareWaiters.get(share.id) ?? new Set()
     shareWaiters.set(share.id, set)
     const waiter = { since, done: false, timer: null, finish: null }
@@ -2641,7 +3025,7 @@ export function apply(ctx, rawConfig) {
       }
     })
     set.add(waiter)
-    waiter.timer = setTimeout(() => waiter.finish(shareEventsPayload(share, since)), SHARE_POLL_MS)
+    waiter.timer = setTimeout(() => waiter.finish(shareEventsPayload(share, since)), waitMs)
   }
 
   function wakeShareWaiters(share) {
@@ -2652,6 +3036,7 @@ export function apply(ctx, rawConfig) {
 
   function appendShareEvent(share, row) {
     share.seq += 1
+    share.updatedAt = Date.now()
     share.events.push({ seq: share.seq, at: row.at, role: row.role, text: row.text })
     if (share.events.length > cfg.shareMaxEvents) share.events.splice(0, share.events.length - cfg.shareMaxEvents)
     void persistShareRecord(share)
@@ -2872,9 +3257,12 @@ button{padding:8px 14px}</style></head>
       }
       const sinceRaw = Number(url.searchParams.get('since') ?? '0')
       const since = Number.isSafeInteger(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0
+      const waitRaw = url.searchParams.get('wait')
+      const waitMs = waitRaw === null ? SHARE_POLL_MS : clampInt(waitRaw, 0, SHARE_POLL_MS, SHARE_POLL_MS)
       const payload = shareEventsPayload(share, since)
       if (payload.events.length > 0) sendShareJson(response, 200, payload)
-      else holdShareEvents(share, since, response)
+      else if (waitMs === 0) sendShareJson(response, 200, payload)
+      else holdShareEvents(share, since, response, waitMs)
       return
     }
     if (request.method === 'POST' && parts.length === 3 && parts[2] === 'send') {
@@ -3481,6 +3869,7 @@ button{padding:8px 14px}</style></head>
     else if (message.type === 'done') await handleRemoteDone(message)
     else if (message.type === 'error') await handleRemoteError(message)
     else if (message.type === 'presence') await handleRemotePresence(message)
+    else if (message.type === 'share:announce') await handleRemoteShareAnnounce(message)
   }
 
   /** Worker side: a manager dispatched a round to one local alias. */
@@ -5857,7 +6246,7 @@ button{padding:8px 14px}</style></head>
       name: 'collab',
       description: '双对话协作：查看全部任务、配对码、共享会话、关联员工、阶段队列、跨设备中继、设置项目名、配置预设与语言、派发任务、收尾或解除。',
       input: {
-        hint: 'tasks | status | pair --action code|rotate|join|status|unpair | share --action start|stop|list|status | queue --action add --prompt ... | link --peer <id|new> | create --name <名字> | manage --name <名字> | stage --action add --prompt ... | relay --action set --mode hub|ntfy | remote --action link --device <名> --worker <别名> | project --name <项目名> | dispatch --worker <id> --task ... | done --worker <id> --summary ...',
+        hint: 'tasks | status | pair --action code|rotate|join|status|unpair | share --action start|stop|list|status|remoteList|remoteRead|remoteSend | queue --action add --prompt ... | link --peer <id|new> | create --name <名字> | manage --name <名字> | stage --action add --prompt ... | relay --action set --mode hub|ntfy | remote --action link --device <名> --worker <别名> | project --name <项目名> | dispatch --worker <id> --task ... | done --worker <id> --summary ...',
       },
       handler: async (invocation) => {
         try {
@@ -5987,7 +6376,18 @@ button{padding:8px 14px}</style></head>
             }
             if (sub === 'list') return { kind: 'success', text: JSON.stringify(shareListAction()) }
             if (sub === 'status') return { kind: 'success', text: JSON.stringify(shareStatusAction()) }
-            return { kind: 'error', text: 'action 必须是 start | stop | list | status。' }
+            if (sub === 'remoteList') return { kind: 'success', text: JSON.stringify(remoteListAction()) }
+            if (sub === 'remoteRead') {
+              const id = typeof args?.id === 'string' ? args.id.trim() : ''
+              const since = args?.since === undefined ? 0 : Number(args.since)
+              return { kind: 'success', text: JSON.stringify(await remoteReadAction(id, since)) }
+            }
+            if (sub === 'remoteSend') {
+              const id = typeof args?.id === 'string' ? args.id.trim() : ''
+              const text = typeof args?.text === 'string' ? args.text : ''
+              return { kind: 'success', text: JSON.stringify(await remoteSendAction(id, text)) }
+            }
+            return { kind: 'error', text: 'action 必须是 start | stop | list | status | remoteList | remoteRead | remoteSend。' }
           }
           if (action === 'pair') {
             const sub = typeof args?.action === 'string' ? args.action : 'status'

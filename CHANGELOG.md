@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.11.0
+
+> 2026-12-03 发布。**已配对设备互通共享**：配对建立/分享 start-stop/60 秒心跳时通过中继广播 `share:announce`（仅未过期分享，含 url/token）；设置页「共享对话」分「我共享出去的 / 对方共享给我的」两段，对方条目可就地打开（插件内嵌视图，非浏览器页），write 档可直接回话；新增 `/collab share remoteList|remoteRead|remoteSend` 宿主代理（8 秒超时、`wait=5000` 短等待、只读/不可达/过期映射）。限制：内容流走 HTTP，跨网络不可达时只能看到列表不能打开；只接受已配对设备的 announce。回滚点：v1.10.0（npm）。
+
+### 互通分享
+
+- 中继新增 `share:announce`：payload 为 `{device, shares:[{id,title,mode,url,token,expiresAt,updatedAt}]}`；配对建立、分享 start/stop、每 60 秒心跳触发；入站按 device 整体替换并持久化。
+- `/collab share` 新增 `remoteList` / `remoteRead` / `remoteSend`：列出配对设备分享、按 since 增量读取、向可写分享发送；只读返回 `read-only`，未知/不可达快速失败。
+- 设置页分享面板拆为本机/已配对设备两段，并支持插件内嵌视图打开与回话。
+- 限制：中继只传列表与 token；内容流直连对方 HTTP，跨网络不可达时只能看到列表、不能打开；只接受已配对设备的 announce。
+
 ## 1.10.0
 
 > 2026-12-03 发布。新增**共享单个对话**：在设置页为任一对话生成链接，另一台设备用浏览器打开即可实时查看并可回话（view 只读 / write 可发送）。宿主内置 HTTP 服务（动态端口、LAN 出口地址自动探测）、`viewer.html` 单文件页面、事件环形缓冲（每分享 500 条，支持 since 增量与 20 秒长轮询）、令牌鉴权与 404 统一、30 次/分钟发送限流、TTL 到期自动清理、重启后分享仍有效。回滚点：v1.9.0（npm）。
