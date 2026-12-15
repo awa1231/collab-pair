@@ -12,6 +12,7 @@ export function createFakeCtx(options = {}) {
   const sections = []
   const listeners = []
   const effects = []
+  const skills = []
   const logs = []
   const tables = new Map()
   let domainCount = 0
@@ -61,7 +62,23 @@ export function createFakeCtx(options = {}) {
       error: (message) => { logs.push(`error: ${String(message)}`) },
       debug: (message) => { logs.push(`debug: ${String(message)}`) },
     },
-    effect: (fn) => { effects.push(fn); return () => {} },
+    // Cordis runs an effect callback as soon as it is registered and keeps the
+    // returned cleanup for disposal. Keeping that timing matters: the plugin
+    // registers its bundled skill inside an effect, so deferring the callback
+    // would make the skill invisible until dispose().
+    effect: (fn, label) => {
+      let cleanup
+      try {
+        cleanup = fn()
+      } catch (error) {
+        logs.push(`effect error: ${String(error)}`)
+      }
+      effects.push({ label: typeof label === 'string' ? label : '', cleanup })
+      return () => {
+        if (typeof cleanup === 'function') return cleanup()
+        return undefined
+      }
+    },
     on: (event, handler) => { listeners.push({ event, handler }); return () => {} },
     systemPrompt: {
       section: (definition) => { sections.push(definition); return () => {} },
@@ -71,6 +88,15 @@ export function createFakeCtx(options = {}) {
     },
     commands: {
       register: (definition) => { commands.push(definition); return () => {} },
+    },
+    skills: {
+      register: (definition) => {
+        skills.push(definition)
+        return () => {
+          const index = skills.indexOf(definition)
+          if (index >= 0) skills.splice(index, 1)
+        }
+      },
     },
     sessions: {
       get: () => undefined,
@@ -84,10 +110,9 @@ export function createFakeCtx(options = {}) {
   }
 
   async function dispose() {
-    for (const effect of effects) {
+    for (const effect of [...effects].reverse()) {
       try {
-        const cleanup = effect()
-        if (typeof cleanup === 'function') await cleanup()
+        if (typeof effect.cleanup === 'function') await effect.cleanup()
       } catch (error) {
         logs.push(`dispose error: ${String(error)}`)
       }
@@ -101,6 +126,7 @@ export function createFakeCtx(options = {}) {
     sections,
     listeners,
     effects,
+    skills,
     logs,
     tables,
     storage,

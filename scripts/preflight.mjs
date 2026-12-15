@@ -68,7 +68,7 @@ function version() {
 
 // 4) package manifest
 function pack() {
-  return runNode('check-pack (11 content files + package.json)', ['scripts/check-pack.mjs'])
+  return runNode('check-pack (13 content files + package.json)', ['scripts/check-pack.mjs'])
 }
 
 // 5) cross-tree sync --check (local only)

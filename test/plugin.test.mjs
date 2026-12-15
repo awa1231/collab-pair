@@ -4,8 +4,13 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { apply, inject } from '../index.js'
 import { createFakeCtx } from './helpers/fake-ctx.mjs'
+
+const SKILL_PATH = fileURLToPath(new URL('../skills/collab-pair/SKILL.md', import.meta.url))
 
 const EXPECTED_TOOLS = [
   'collab_sessions',
@@ -69,7 +74,7 @@ function statusTool(fake) {
   return tool.definition
 }
 
-test('apply() registers 12 tools (8 gated), 1 command, 1 prompt section, 1 listener', async () => {
+test('apply() registers 12 tools (8 gated), 1 command, 1 prompt section, 1 listener, and the skill', async () => {
   const fake = createFakeCtx({ storage: 'none' })
   try {
     assert.doesNotThrow(() => applyWithUnrefTimers(fake.ctx))
@@ -87,11 +92,62 @@ test('apply() registers 12 tools (8 gated), 1 command, 1 prompt section, 1 liste
     assert.equal(fake.sections[0].name, 'collab-pair')
     assert.equal(fake.listeners.length, 1)
     assert.equal(fake.listeners[0].event, 'session/event')
-    assert.equal(fake.effects.length, 2)
+    // Two cleanup effects (storage/timers) plus the skill registration effect.
+    assert.equal(fake.effects.length, 3)
     assert.deepEqual(inject, ['tools', 'systemPrompt', 'agents', 'sessions', 'commands'])
   } finally {
     await fake.dispose()
   }
+})
+
+test('apply() registers the built-in collab-pair skill from SKILL.md', async () => {
+  const fake = createFakeCtx({ storage: 'none' })
+  try {
+    assert.doesNotThrow(() => applyWithUnrefTimers(fake.ctx))
+    await tick()
+    const skill = fake.skills.find((entry) => entry.name === 'collab-pair')
+    assert.ok(skill, 'the collab-pair skill was not registered on ctx.skills')
+    assert.equal(skill.name, 'collab-pair')
+    assert.equal(skill.source, 'runtime')
+    assert.ok(typeof skill.description === 'string' && skill.description.trim() !== '', 'description must not be empty')
+    assert.ok(skill.description.length <= 1024, 'description must be at most 1024 characters')
+    assert.match(String(skill.content), /经理|collab/, 'skill content must describe the manager workflow')
+    assert.match(String(skill.content), /在任意 Agent 中使用共享链接/, 'skill must cover the cross-agent shared-link section')
+    assert.equal(skill.resourceBase?.kind, 'directory')
+    assert.ok(typeof skill.resourceBase.path === 'string' && skill.resourceBase.path !== '')
+    assert.ok(existsSync(skill.resourceBase.path), 'skill resourceBase directory must exist')
+    assert.ok(statSync(skill.resourceBase.path).isDirectory())
+    assert.ok(existsSync(join(skill.resourceBase.path, 'SKILL.md')), 'SKILL.md must sit in resourceBase')
+  } finally {
+    await fake.dispose()
+  }
+})
+
+test('bundled SKILL.md uses standard Agent Skills frontmatter and stays within 120-180 lines', () => {
+  const raw = readFileSync(SKILL_PATH, 'utf8')
+  assert.match(raw, /^---\r?\n/)
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(raw)
+  assert.ok(frontmatter, 'SKILL.md must start with a frontmatter block')
+  const entries = frontmatter[1]
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '')
+    .map((line) => {
+      const match = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line)
+      assert.ok(match, `unexpected frontmatter line: ${line}`)
+      return { key: match[1], value: match[2].trim() }
+    })
+  assert.deepEqual(entries.map((entry) => entry.key), ['name', 'description', 'license'])
+  const byKey = Object.fromEntries(entries.map((entry) => [entry.key, entry.value]))
+  assert.equal(byKey.name, 'collab-pair')
+  assert.match(byKey.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'name must be lowercase hyphenated')
+  assert.ok(byKey.description.length > 0, 'description must not be empty')
+  assert.ok(byKey.description.length <= 1024, 'description must be at most 1024 characters')
+  assert.equal(byKey.license, 'MIT')
+  assert.equal(Object.hasOwn(byKey, 'whenToUse'), false, 'whenToUse must not be a top-level frontmatter key')
+  assert.match(raw, /##\s+2\.\s+在任意 Agent 中使用共享链接（Claude Code \/ Codex \/ curl）/)
+  assert.match(raw, /##\s+3\.\s+在 DSH 中/)
+  const lineCount = raw.trimEnd().split(/\r?\n/).length
+  assert.ok(lineCount >= 120 && lineCount <= 180, `SKILL.md must be 120-180 lines (got ${lineCount})`)
 })
 
 test('collab_status falls back to memory without storageDomain', async () => {

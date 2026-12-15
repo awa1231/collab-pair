@@ -218,7 +218,7 @@ test('share start/page/events/send/modes/stop/ttl', { timeout: 60_000 }, async (
   }
 })
 
-test('viewer.html is in npm pack --dry-run (12 entries = 11 content + package.json)', { timeout: 60_000 }, () => {
+test('viewer.html, the bundled skill and its installer are in npm pack --dry-run (14 entries = 13 content + package.json)', { timeout: 60_000 }, () => {
   const output = execSync('npm pack --dry-run --json --ignore-scripts', {
     cwd: SOURCE_ROOT,
     encoding: 'utf8',
@@ -233,6 +233,10 @@ test('viewer.html is in npm pack --dry-run (12 entries = 11 content + package.js
   const viewerEntries = files.filter((file) => file === 'viewer.html')
   assert.equal(viewerEntries.length, 1, 'viewer.html must be packed exactly once')
   assert.ok(viewerEntries[0], 'viewer.html must be packed')
-  assert.equal(files.length, 12)
-  assert.equal(files.filter((file) => file !== 'package.json').length, 11)
+  const skillEntries = files.filter((file) => file === 'skills/collab-pair/SKILL.md')
+  assert.equal(skillEntries.length, 1, 'skills/collab-pair/SKILL.md must be packed exactly once')
+  const installerEntries = files.filter((file) => file === 'skills/install-skill.mjs')
+  assert.equal(installerEntries.length, 1, 'skills/install-skill.mjs must be packed exactly once')
+  assert.equal(files.length, 14)
+  assert.equal(files.filter((file) => file !== 'package.json').length, 13)
 })

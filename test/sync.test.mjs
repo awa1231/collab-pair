@@ -43,6 +43,7 @@ const PACKAGE_FILES = [
   'README.md',
   'LICENSE',
   'CHANGELOG.md',
+  'skills',
 ]
 
 const SOURCE_PACKAGE = {
@@ -85,6 +86,8 @@ function makeFixture() {
   writeSource('README.md', '# Fixture\n')
   writeSource('LICENSE', 'MIT\n')
   writeSource('CHANGELOG.md', '# Changelog\n\n## 9.9.9\n\n- fixture\n')
+  writeSource('skills/collab-pair/SKILL.md', '---\nname: collab-pair\ndescription: fixture skill\nlicense: MIT\n---\n\n# fixture skill\n')
+  writeSource('skills/install-skill.mjs', '// fixture skill installer\n')
   return {
     root,
     sourceDir,
@@ -128,8 +131,15 @@ test('sync copies the payload, rewrites ids and generates package.json', () => {
   try {
     const result = runSync(fixture)
     assert.equal(result.status, 0, combined(result))
-    for (const relativePath of ['index.js', 'client.js', 'hub.js', 'cordis.patch.yml', 'icon.svg', 'viewer.html', 'locale/en.json', 'locale/zh.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'package.json']) {
+    for (const relativePath of ['index.js', 'client.js', 'hub.js', 'cordis.patch.yml', 'icon.svg', 'viewer.html', 'locale/en.json', 'locale/zh.json', 'README.md', 'LICENSE', 'CHANGELOG.md', 'skills/collab-pair/SKILL.md', 'skills/install-skill.mjs', 'package.json']) {
       assert.ok(existsSync(join(fixture.targetDir, relativePath)), `missing ${relativePath}`)
+    }
+    for (const relativePath of ['skills/collab-pair/SKILL.md', 'skills/install-skill.mjs']) {
+      assert.equal(
+        readFileSync(join(fixture.targetDir, relativePath), 'utf8'),
+        readFileSync(join(fixture.sourceDir, relativePath), 'utf8'),
+        `${relativePath} must be copied verbatim, preserving its directory`,
+      )
     }
 
     const client = readFileSync(join(fixture.targetDir, 'client.js'), 'utf8')

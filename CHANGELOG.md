@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.12.0
+
+> 2026-12-15 发布。新增**内置 Agent Skill**：标准 Agent Skills 布局（`skills/collab-pair/SKILL.md`，frontmatter 仅 `name`/`description`/`license`），装插件后 DSH 自动注册为 `collab-pair` 技能；同一份文件可复制到 `~/.claude/skills/collab-pair/`（Claude Code）或 `~/.codex/skills/collab-pair/`（Codex），附 `skills/install-skill.mjs` 一键安装（`--target claude,codex`、`--project`、`--dest`、`--force`）。SKILL.md 含 DSH 工具/命令操作手册，以及任意 Agent 用 curl 读写共享对话（`/s/:id/events`、`/s/:id/send`）的协议说明。回滚点：v1.11.0（npm）。
+
+### Agent 技能
+
+- 新增 `skills/collab-pair/SKILL.md`：按 Agent Skills 标准只保留 `name`、`description`（≤1024 字符）、`license` 三个 frontmatter 字段，`description` 合并中英文触发词；正文改为跨 agent 中性口吻，覆盖经理/员工多对话协作、跨设备配对（局域网 / ntfy）、共享单个对话、阶段队列与验收、对话待办，并附工具/命令速查、返回字段与常见坑。
+- 新增「在任意 Agent 中使用共享链接（Claude Code / Codex / curl）」章节：说明 `GET /s/:id/events`（`since` / `wait`、`next`）与 `POST /s/:id/send`（仅 write 档、token 鉴权）；DSH 专属的 `collab_*` 工具与 `/collab` 命令单独成节并标注「在 DSH 中」。
+- 新增 `skills/install-skill.mjs` 零依赖安装脚本：`--target claude,codex` 安装到 `~/.claude/skills/collab-pair` 与 `~/.codex/skills/collab-pair`，`--project` 安装到当前项目的 `.claude/skills` 与 `.codex/skills`，`--dest <dir>` 指定技能根目录，`--force` 覆盖，已存在默认跳过；未知 target 退出 1。
+- 宿主提供技能服务时，插件把该文件作为运行时技能注册为 `collab-pair`（`description` / 正文与 `resourceBase`）；宿主没有技能服务时跳过注册，其余功能不受影响。
+- 技能只是只读指引，不改变插件行为；项目目标、任务拆解与验收标准仍由项目经理对话掌握。
+
+### 测试与打包
+
+- 新增 `test/skill-install.test.mjs`：覆盖 `--dest` 安装与内容一致、重复安装跳过、`--force` 覆盖、`--project` 路径、用户目录路径与未知 target 退出 1。
+- `test/plugin.test.mjs` 结构断言改为标准 frontmatter（仅 `name` / `description` / `license`、name 小写连字符、description ≤1024、无顶层 `whenToUse`），并校验跨 Agent 章节与 120–180 行。
+- `test/helpers/fake-ctx.mjs` 增加 `skills.register` 支持，并让 `effect` 按 Cordis 语义在注册时立即执行回调。
+- `package.json` 的 `files` 继续包含 `skills`；`publish/sync.mjs` 复制 `skills/collab-pair/SKILL.md` 与 `skills/install-skill.mjs`；`check-pack` 断言更新为 14 条目（13 内容文件 + package.json），并显式要求技能文件与安装脚本存在；`preflight` 的 check-pack 标签同步更新。
+- `test/sync.test.mjs` 覆盖技能文件与安装脚本原样复制；`test/share.test.mjs` 的打包计数更新为 14 条目 / 13 内容文件。
+
+### 文档
+
+- README 中英文新增「在其他 Agent 中安装（Claude Code / Codex）」小节（两条路径、安装命令、手动复制、DSH 无需手动安装）；「Agent skill / 智能体技能」更新为标准 Agent Skills 布局说明；发布包条目数更新为 13 内容文件 + package.json = 14 条目。
+
 ## 1.11.0
 
 > 2026-12-03 发布。**已配对设备互通共享**：配对建立/分享 start-stop/60 秒心跳时通过中继广播 `share:announce`（仅未过期分享，含 url/token）；设置页「共享对话」分「我共享出去的 / 对方共享给我的」两段，对方条目可就地打开（插件内嵌视图，非浏览器页），write 档可直接回话；新增 `/collab share remoteList|remoteRead|remoteSend` 宿主代理（8 秒超时、`wait=5000` 短等待、只读/不可达/过期映射）。限制：内容流走 HTTP，跨网络不可达时只能看到列表不能打开；只接受已配对设备的 announce。回滚点：v1.10.0（npm）。

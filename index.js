@@ -20,8 +20,10 @@ import { spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import { createServer } from 'node:http'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { hostname, networkInterfaces } from 'node:os'
+import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const inject = ['tools', 'systemPrompt', 'agents', 'sessions', 'commands']
@@ -67,10 +69,12 @@ const SHARE_REMOTE_READ_WAIT_MS = 5000
 const SHARE_SEND_RATE_MAX = 30
 const SHARE_SEND_RATE_WINDOW_MS = 60000
 const SHARE_VIEWER_PATH = fileURLToPath(new URL('./viewer.html', import.meta.url))
+const SKILL_FILES = fileURLToPath(new URL('./skills/collab-pair/SKILL.md', import.meta.url))
+const DEFAULT_SKILL_DESCRIPTION = '双对话协作：把项目经理对话与多个员工对话连接起来，派发任务、汇总回报并按阶段推进。'
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.11.0'
+const ENGINE = 'collab-pair/1.12.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },
@@ -649,6 +653,98 @@ function ntfyBackoffDelay(level) {
 }
 
 /**
+ * Parse the simple `key: value` fields at the top of a SKILL.md file, without
+ * pulling in a YAML dependency. Tolerates a leading BOM, CRLF, quoted values,
+ * unknown keys, and a one-level `metadata:` mapping; the body is everything
+ * after the frontmatter block. A file without frontmatter keeps its full text
+ * as the body, so the `# title` section is still the skill content.
+ * @param raw - the SKILL.md text.
+ * @returns the parsed frontmatter and the markdown body.
+ */
+function parseSkillMarkdown(raw) {
+  const text = String(raw || '').replace(/^\uFEFF/, '')
+  const opening = /^---[ \t]*\r?\n/.exec(text)
+  if (opening === null) return { meta: {}, body: text }
+  const rest = text.slice(opening[0].length)
+  const closing = /(?:^|\r?\n)---[ \t]*(?:\r?\n|$)/.exec(rest)
+  if (closing === null) return { meta: {}, body: text }
+  const meta = {}
+  let metadata = null
+  for (const rawLine of rest.slice(0, closing.index).split(/\r?\n/)) {
+    const line = rawLine.replace(/\s+$/, '')
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue
+    const hit = /^([A-Za-z][A-Za-z0-9_.-]*):\s*(.*)$/.exec(line.trim())
+    if (hit === null) continue
+    const key = hit[1]
+    let value = hit[2].trim()
+    if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.slice(1, -1)
+    }
+    if (/^[ \t]/.test(line)) {
+      if (metadata !== null) metadata[key] = value
+      continue
+    }
+    if (key === 'metadata' && value === '') {
+      metadata = {}
+      meta.metadata = metadata
+      continue
+    }
+    metadata = null
+    meta[key] = value
+  }
+  return { meta, body: rest.slice(closing.index + closing[0].length) }
+}
+
+/**
+ * Register the bundled SKILL.md as a runtime skill so the model can load it on
+ * demand. The `skills` service is optional: skip silently when it is absent,
+ * and warn (without throwing) when the skill file cannot be read.
+ */
+function installBundledSkills(ctx) {
+  const register = (target) => {
+    if (!target.skills || typeof target.skills.register !== 'function') return
+    let raw
+    try {
+      raw = readFileSync(SKILL_FILES, 'utf8')
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: bundled skill file is missing; skipping ${SKILL_FILES}: ${String(error)}`)
+      return
+    }
+    try {
+      const parsed = parseSkillMarkdown(raw)
+      const name = parsed.meta.name || 'collab-pair'
+      const description = parsed.meta.description || DEFAULT_SKILL_DESCRIPTION
+      // Standard Agent Skills only carry name/description/license; accept
+      // metadata.when_to_use (dotted or nested) and fall back to description.
+      const metadataWhenToUse = typeof parsed.meta.metadata === 'object' && parsed.meta.metadata !== null
+        ? parsed.meta.metadata.when_to_use
+        : undefined
+      const whenToUse = parsed.meta.whenToUse
+        || parsed.meta.when_to_use
+        || parsed.meta['metadata.when_to_use']
+        || metadataWhenToUse
+        || description
+      target.effect(() => target.skills.register({
+        name,
+        description,
+        whenToUse,
+        source: 'runtime',
+        content: parsed.body,
+        resourceBase: { kind: 'directory', path: dirname(SKILL_FILES) },
+      }), `collab-pair: skill ${name}`)
+    } catch (error) {
+      ctx.logger.warn(`collab-pair: registering the bundled skill failed: ${String(error)}`)
+    }
+  }
+  try {
+    if (typeof ctx.inject === 'function') ctx.inject(['skills'], register)
+    else register(ctx)
+  } catch (error) {
+    ctx.logger.warn(`collab-pair: installing the bundled skill failed: ${String(error)}`)
+  }
+}
+
+/**
  * Split one `/collab` invocation into an action and its arguments.
  * The body may be a JSON object (what the settings page sends) or `--key value`
  * flags (what a person types).
@@ -1149,6 +1245,7 @@ export function apply(ctx, rawConfig) {
 
   registerTools()
   registerCommand()
+  installBundledSkills(ctx)
 
   // ---------------------------------------------------------------- storage
 

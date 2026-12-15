@@ -10,9 +10,40 @@
 dsh plugin add dsh-collab-pair
 ```
 
-Or install `dsh-collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collab To-do**. The settings UI ships English and Chinese and follows the app language. The published package contains **11 content files + package.json = 12 entries**, including `viewer.html` for shared conversations; `check-pack` enforces that set.
+Or install `dsh-collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collab To-do**. The settings UI ships English and Chinese and follows the app language. The published package contains **13 content files + package.json = 14 entries**, including `viewer.html` for shared conversations, the bundled Agent skill at `skills/collab-pair/SKILL.md`, and its zero-dependency installer `skills/install-skill.mjs`; `check-pack` enforces that set.
 
 **The plugin only links conversations.** Goals, task breakdown, and acceptance criteria stay with the project manager; the plugin never asks for them again.
+
+## Agent skill
+
+The package ships a built-in Agent skill at `skills/collab-pair/SKILL.md`, in the standard Agent Skills layout (`collab-pair/SKILL.md` with only `name`, `description` and `license` frontmatter). When the host exposes the skills service, the plugin registers it as `collab-pair`; when no skills service exists, registration is skipped and everything else works unchanged.
+
+The skill is a compact operating manual for the plugin: when to use manager mode, how to pair devices, share a conversation, run stage acceptance and the conversation to-do queue, plus the tool/command quick reference and known pitfalls. Ask the agent to dispatch work to several workers, connect another device, share the current conversation, or run a project in accepted stages and it can load the skill on demand instead of deriving the workflow from this README. It also documents the shared-link HTTP API, so any agent (Claude Code, Codex, a plain shell) can read or write a shared conversation with `curl`. It is read-only guidance and does not change plugin behavior; goals, tasks, and acceptance still live in the manager conversation.
+
+### Install in other agents (Claude Code / Codex)
+
+The same skill directory can be installed outside DSH:
+
+- Claude Code: `~/.claude/skills/collab-pair/` (or a project's `.claude/skills/collab-pair/`)
+- Codex: `~/.codex/skills/collab-pair/` (or a project's `.codex/skills/collab-pair/`)
+
+From the package or source root:
+
+```bash
+node skills/install-skill.mjs --target claude,codex
+```
+
+`--project` installs into the current directory's `.claude/skills/` and `.codex/skills/`; `--dest <skills-root>` installs into an explicit skills root; `--force` overwrites an existing copy — without it, an existing `collab-pair/` is skipped and reported. The installer has no dependencies and uses `os.homedir()` on Windows.
+
+Or copy by hand:
+
+```bash
+mkdir -p ~/.claude/skills ~/.codex/skills
+cp -R skills/collab-pair ~/.claude/skills/
+cp -R skills/collab-pair ~/.codex/skills/
+```
+
+In DSH, install and enable the plugin instead: it registers the bundled skill automatically, so no manual skill installation is needed.
 
 One manager can run several workers, each with its own round counter:
 
@@ -372,9 +403,40 @@ Cross-device delivery state also persists in the `collab_pair_remote` domain (`s
 dsh plugin add dsh-collab-pair
 ```
 
-或在 DSH 的插件管理里用包名 `dsh-collab-pair` 安装。安装后刷新页面，在 **设置 → 协作待办** 打开。界面中英文跟随应用语言。发布包含 **11 个内容文件 + package.json = 12 个条目**，其中包含共享对话用的 `viewer.html`；`check-pack` 会校验这个集合。
+或在 DSH 的插件管理里用包名 `dsh-collab-pair` 安装。安装后刷新页面，在 **设置 → 协作待办** 打开。界面中英文跟随应用语言。发布包含 **13 个内容文件 + package.json = 14 个条目**，其中包含共享对话用的 `viewer.html`、内置技能 `skills/collab-pair/SKILL.md` 和零依赖安装脚本 `skills/install-skill.mjs`；`check-pack` 会校验这个集合。
 
 **插件只做一件事：把员工对话关联到项目经理对话。** 目标、任务拆解、验收标准都由项目经理在对话里掌握，插件不重复收集。
+
+## 智能体技能
+
+包内内置了给 Agent 看的技能文件 `skills/collab-pair/SKILL.md`，采用标准 Agent Skills 目录布局（`collab-pair/SKILL.md`，frontmatter 只保留 `name`、`description`、`license`）。宿主提供技能服务时，插件会把它注册为 `collab-pair`；宿主没有技能服务时自动跳过注册，其余功能照常工作。
+
+这份技能是本插件的精简操作手册：何时进入经理模式、如何跨设备配对、共享一个对话、阶段验收与对话待办，以及工具/命令速查和常见坑。当用户要求把活派给多个员工、连接另一台设备、共享当前对话，或按阶段验收推进项目时，Agent 可以按需加载它，不必从 README 推导流程；技能也记录了共享链接的 HTTP 接口，任何 Agent（Claude Code、Codex、普通 shell）都能用 `curl` 读写共享对话。技能只是只读指引，不改变插件行为；目标、任务和验收标准仍由项目经理对话掌握。
+
+### 在其他 Agent 中安装（Claude Code / Codex）
+
+同一份技能目录可以装到 DSH 之外：
+
+- Claude Code：`~/.claude/skills/collab-pair/`（或项目内 `.claude/skills/collab-pair/`）
+- Codex：`~/.codex/skills/collab-pair/`（或项目内 `.codex/skills/collab-pair/`）
+
+在包或源码根目录执行：
+
+```bash
+node skills/install-skill.mjs --target claude,codex
+```
+
+`--project` 装到当前目录的 `.claude/skills/` 与 `.codex/skills/`；`--dest <skills根目录>` 装到指定技能根目录；`--force` 覆盖已有副本——不加时已存在的 `collab-pair/` 会跳过并提示。安装脚本零依赖，Windows 下用 `os.homedir()` 定位用户目录。
+
+也可以手动复制：
+
+```bash
+mkdir -p ~/.claude/skills ~/.codex/skills
+cp -R skills/collab-pair ~/.claude/skills/
+cp -R skills/collab-pair ~/.codex/skills/
+```
+
+在 DSH 中不需要手动安装：装入并启用插件后会自动注册同一份内置技能。
 
 一个项目经理可以同时管理**多个员工**，每个员工各自跑自己的轮次：
 
