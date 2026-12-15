@@ -1,41 +1,78 @@
-# dsh-collab-pair
+# Collab Pair
 
-> A DSH collaboration plugin for large projects: link a project-manager conversation to local or remote workers, dispatch rounds, relay results and manage stages. It also provides a prompt to-do queue for any conversation: pre-write several prompts and the next one is sent when a turn ends.
+> Cross-agent Agent Skill + DSH plugin — manager ↔ worker multi-conversation collaboration, pairing-code cross-device runs, sharing a single conversation, and stage progression.
 
-[**GitHub**](https://github.com/awa1231/dsh-collab-pair) · [Give it a star ★](https://github.com/awa1231/dsh-collab-pair)
+[**GitHub**](https://github.com/awa1231/collab-pair) · [**npm**](https://www.npmjs.com/package/collab-pair) · [Give it a star ★](https://github.com/awa1231/collab-pair)
 
 ## Install
 
+Collab Pair is one portable Agent Skill plus an optional DSH plugin. Install it where you work; the skill runs in any Agent Skills host, and the DSH plugin adds the collaboration runtime.
+
+### Claude Code
+
+Install the skill to `~/.claude/skills/collab-pair/` (or a project's `.claude/skills/collab-pair/`):
+
 ```bash
-dsh plugin add dsh-collab-pair
+node skills/install-skill.mjs --target claude
 ```
 
-Or install `dsh-collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collab To-do**. The settings UI ships English and Chinese and follows the app language. The published package contains **13 content files + package.json = 14 entries**, including `viewer.html` for shared conversations, the bundled Agent skill at `skills/collab-pair/SKILL.md`, and its zero-dependency installer `skills/install-skill.mjs`; `check-pack` enforces that set.
+Run this from the package or source root. Add `--project` for the project-local copy, or copy `skills/collab-pair/` by hand (see `Agent skill` below).
 
-**The plugin only links conversations.** Goals, task breakdown, and acceptance criteria stay with the project manager; the plugin never asks for them again.
+### Codex
+
+Install the skill to `~/.codex/skills/collab-pair/` (or a project's `.codex/skills/collab-pair/`):
+
+```bash
+node skills/install-skill.mjs --target codex
+```
+
+Add `--project` for the project-local copy.
+
+### DSH plugin
+
+```bash
+npm i -g collab-pair
+dsh plugin add collab-pair
+```
+
+Or install `collab-pair` from the DSH plugin manager, refresh the page, and open **Settings → Collab To-do**. The plugin registers the bundled `collab-pair` Agent Skill automatically, so no separate skill install is needed. The settings UI ships English and Chinese and follows the app language. The published package contains **13 content files + package.json = 14 entries**, including `viewer.html`, `skills/collab-pair/SKILL.md`, and `skills/install-skill.mjs`; `check-pack` enforces that set.
+
+> **Scope:** The Agent Skill and the shared-link HTTP API work in Claude Code, Codex, and any other Agent. Sections marked **[DSH plugin]** require DeepSeek Harness with this plugin installed; DSH adds the `collab_*` tools and `/collab` commands on top of the same skill.
+
+## Read or write a shared conversation from any Agent (curl)
+
+A shared DSH conversation is reachable over plain HTTP. The link created in DSH with `/collab share` or the Settings share card looks like `http://<host>:<port>/s/<id>?t=<token>` and works from Claude Code, Codex, or any shell — no plugin or account is required on the reading side.
+
+Read incremental events:
+
+```bash
+curl "http://<host>:<port>/s/<id>/events?t=<token>&since=0&wait=0"
+```
+
+- The JSON contains `ok`, `events: [{ seq, at, role, text }]`, `next`, and `share: { mode, title, status }`; `mode` is `share.mode` (when a top-level `mode` is present it has the same value).
+- Pass the previous response's `next` as `since`; `wait` is 0–20000 ms (0 returns immediately, larger values long-poll up to 20 s). Follow live with `since=<next>&wait=20000`.
+- `events` contains only `seq > since`, ordered by `seq`; `next` is the newest available sequence. A 404 means the share was stopped, expired, or unknown, or the token is wrong — stop polling.
+
+Send a message (write mode only):
+
+```bash
+curl -X POST "http://<host>:<port>/s/<id>/send" \
+  -H "content-type: application/json" \
+  -d '{"t":"<token>","text":"..."}'
+```
+
+- Success returns `{"ok":true,"queued":true}`. `view` mode returns 403 `read-only`; empty text 400; too many sends 429; expired/unknown/wrong-token links 404. The text is injected into the shared conversation as a user message.
+- **Token = credential.** The link and request body carry it; never paste it into reports, logs, or public chats. The content stream is plain HTTP (LAN-only by default); across networks put it behind an HTTPS tunnel and open the firewall. From another machine use the peer's LAN IP, not `127.0.0.1`.
+
+Share management stays in DSH (`/collab share start/stop/list/status`); see the share section below.
 
 ## Agent skill
 
-The package ships a built-in Agent skill at `skills/collab-pair/SKILL.md`, in the standard Agent Skills layout (`collab-pair/SKILL.md` with only `name`, `description` and `license` frontmatter). When the host exposes the skills service, the plugin registers it as `collab-pair`; when no skills service exists, registration is skipped and everything else works unchanged.
+Collab Pair is first a portable Agent Skill at `skills/collab-pair/SKILL.md` in the standard Agent Skills layout (only `name`, `description`, and `license` frontmatter). The same file ships with the DSH plugin: when the host exposes a skills service, the plugin registers it as `collab-pair`; when no skills service exists, registration is skipped and everything else works unchanged.
 
-The skill is a compact operating manual for the plugin: when to use manager mode, how to pair devices, share a conversation, run stage acceptance and the conversation to-do queue, plus the tool/command quick reference and known pitfalls. Ask the agent to dispatch work to several workers, connect another device, share the current conversation, or run a project in accepted stages and it can load the skill on demand instead of deriving the workflow from this README. It also documents the shared-link HTTP API, so any agent (Claude Code, Codex, a plain shell) can read or write a shared conversation with `curl`. It is read-only guidance and does not change plugin behavior; goals, tasks, and acceptance still live in the manager conversation.
+The skill is a compact operating manual for the plugin: when to use manager mode, how to pair devices, share a conversation, run stage acceptance and the conversation to-do queue, plus the tool/command quick reference and known pitfalls. It also documents the shared-link HTTP API from the section above, so any agent can read or write a shared conversation with `curl`. It is read-only guidance and does not change plugin behavior; goals, tasks, and acceptance still live in the manager conversation.
 
-### Install in other agents (Claude Code / Codex)
-
-The same skill directory can be installed outside DSH:
-
-- Claude Code: `~/.claude/skills/collab-pair/` (or a project's `.claude/skills/collab-pair/`)
-- Codex: `~/.codex/skills/collab-pair/` (or a project's `.codex/skills/collab-pair/`)
-
-From the package or source root:
-
-```bash
-node skills/install-skill.mjs --target claude,codex
-```
-
-`--project` installs into the current directory's `.claude/skills/` and `.codex/skills/`; `--dest <skills-root>` installs into an explicit skills root; `--force` overwrites an existing copy — without it, an existing `collab-pair/` is skipped and reported. The installer has no dependencies and uses `os.homedir()` on Windows.
-
-Or copy by hand:
+Manual copy and installer options:
 
 ```bash
 mkdir -p ~/.claude/skills ~/.codex/skills
@@ -43,7 +80,9 @@ cp -R skills/collab-pair ~/.claude/skills/
 cp -R skills/collab-pair ~/.codex/skills/
 ```
 
-In DSH, install and enable the plugin instead: it registers the bundled skill automatically, so no manual skill installation is needed.
+`--target claude,codex` installs both home directories; `--project` installs into the current directory's `.claude/skills/` and `.codex/skills/`; `--dest <skills-root>` installs into an explicit skills root; `--force` overwrites an existing copy — without it, an existing `collab-pair/` is skipped and reported. The installer has no dependencies and uses `os.homedir()` on Windows. In DSH, enable the plugin and the skill registers automatically.
+
+### [DSH plugin] Manager ↔ worker model
 
 One manager can run several workers, each with its own round counter:
 
@@ -57,7 +96,7 @@ Worker A / Worker B / … (execute the task, then collab_report)
 Manager receives a collaboration report → next round for that worker, or collab_done
 ```
 
-## Visual settings page
+## [DSH plugin] Visual settings page
 
 **Settings → Collab To-do**, top to bottom:
 
@@ -73,7 +112,7 @@ Manager receives a collaboration report → next round for that worker, or colla
 
 Right-click a conversation in the sidebar and choose **Set as project manager (start)**: the plugin creates and links a starter worker, then sends that conversation a manager-mode instruction to create more workers itself and delegate the execution.
 
-### Manager mode
+### [DSH plugin] Manager mode
 
 Once a conversation is a manager, its prompt tells it to:
 
@@ -89,17 +128,17 @@ The header also has a **Message language** selector (中文 / English). It switc
 
 The page only links, unlinks, and reports status. Goals, tasks, and acceptance stay in the manager conversation.
 
-## Language
+## [DSH plugin] Language
 
 - The settings page follows the app language; English and Chinese ship in the package.
 - Generated collaboration messages follow the `language` config (`zh` or `en`, default `zh`). Switch it in the page header (**Message language**) or with `/collab language en`. The command persists the config and reloads the plugin.
 - Built-in title prefixes follow `language`: `【项目经理】`/`【员工】` for zh, `[Manager]`/`[Worker]` for en. Custom `prefixManager`/`prefixWorker` values override the defaults; switching language re-prefixes linked titles on reload.
 
-## Report batching
+## [DSH plugin] Report batching
 
 When a manager has **more than one active worker**, reports are collected for `batchWindowSeconds` (default 30) or until `batchMaxReports` (default 6), then delivered as one digest sorted blocked → partial → done. A digest is only followed by the next digest after the manager finishes that turn, so a slow manager is not flooded. A manager with a single worker keeps immediate reports. Set `reportBatching: false` to always deliver one message per report.
 
-## Unattended runs
+## [DSH plugin] Unattended runs
 
 Once a round is dispatched, the worker finishing wakes the manager automatically; the settings page does not need to stay open. For long projects:
 
@@ -109,7 +148,7 @@ Once a round is dispatched, the worker finishing wakes the manager automatically
 
 Set `autoNudge: false` to disable reminders.
 
-## Cross-device collaboration
+## [DSH plugin] Cross-device collaboration
 
 DSH is local-first: the signed-in account identifies devices but does not relay messages between them, so the plugin ships a tiny relay hub and connects **out** to it. That works across networks with a tunnel, and no inbound port is needed on worker devices.
 
@@ -152,9 +191,9 @@ DSH is local-first: the signed-in account identifies devices but does not relay 
 Run the hub on one machine or a small VPS. The token is now **mandatory and explicit**: pass a random secret of at least 8 characters (or set `COLLAB_HUB_TOKEN`); missing, empty, `"true"` or a shorter token prints usage and exits non-zero. The hub listens on `127.0.0.1` by default, prints only the **SHA-256 fingerprint** of the token (never the token itself), and logs its `instance` / `protocol: 2` at startup.
 
 ```bash
-node node_modules/dsh-collab-pair/hub.js --port 8787 --token <long-random-secret>
+node node_modules/collab-pair/hub.js --port 8787 --token <long-random-secret>
 # local-only by default; to accept other devices bind explicitly and put TLS in front:
-node node_modules/dsh-collab-pair/hub.js --port 8787 --host 0.0.0.0 --token <long-random-secret>
+node node_modules/collab-pair/hub.js --port 8787 --host 0.0.0.0 --token <long-random-secret>
 cloudflared tunnel --url http://127.0.0.1:8787
 ```
 
@@ -198,7 +237,7 @@ Cross-device checklist:
 - the worker device registered its alias, and the manager linked that device + alias;
 - remote workers run on their own machine, so files are **not** shared: use a common git remote or network drive, or ask the worker to return patches/text in its report.
 
-## Share one conversation
+## [DSH plugin] Share one conversation
 
 Share one conversation as a web page; the viewer needs no account.
 
@@ -207,11 +246,11 @@ Share one conversation as a web page; the viewer needs no account.
 3. `/collab share {"action":"stop","id":"…"}` ends it immediately; opening an expired link returns 404.
 
 - **Modes:** `view` is read-only — `POST /s/:id/send` returns 403. `write` injects the posted text into the shared conversation as a user message (up to 30 sends/minute).
-- **HTTP:** `GET /s/:id?t=…` serves `viewer.html`; `GET /s/:id/events?t=…&since=…` returns incremental events (long-poll up to 20 s); `POST /s/:id/send` accepts `{text}`.
+- **HTTP:** `GET /s/:id?t=…` serves `viewer.html`; `GET /s/:id/events?t=…&since=…&wait=…` returns `{ ok, events, next, share: { mode, … } }` (incremental; `wait` 0–20000 ms, default long-poll up to 20 s); `POST /s/:id/send` accepts `{ t, text }`. Any Agent can use this API with `curl` (see above).
 - **Lifetime:** each share has a TTL (minimum 5 minutes) and keeps the latest 500 events; expired, unknown, or wrong-token links return 404.
 - **Security:** the link is the credential. LAN links use plain HTTP; for access outside the LAN put the URL behind an HTTPS tunnel and treat it as a secret.
 
-### Share with a paired device
+### [DSH plugin] Share with a paired device
 
 Once two devices are paired (pairing code / relay), each side announces its active shares through `share:announce` when pairing is established, on start/stop, and every 60 s. The share panel then has two sections: shares on this device and shares from the paired device.
 
@@ -220,7 +259,7 @@ Once two devices are paired (pairing code / relay), each side announces its acti
 - **Reachability limit:** only the list is relayed. Opening and streaming content goes directly over HTTP to the peer. Across networks without a tunnel/NAT path you can still see the list, but opening the share fails as unreachable — use the same LAN or an HTTPS tunnel.
 - Read-only shares cannot send; `remoteSend` returns `read-only`. Unknown/expired shares return `expired`; timeouts and peer HTTP 5xx return `unreachable` instead of hanging.
 
-## Stage queue
+## [DSH plugin] Stage queue
 
 A human can pre-write several large stages for one worker; finishing one dispatches the next automatically.
 
@@ -230,7 +269,7 @@ A human can pre-write several large stages for one worker; finishing one dispatc
 - A stage is a normal round: the worker reports as usual, and `complete` waits until no round is pending.
 - The queue is stored on the worker link; `remove` deletes a pending stage, `clear` removes all pending stages.
 
-## Conversation to-do queue
+## [DSH plugin] Conversation to-do queue
 
 Any conversation, not only a manager, can have its own prompt queue:
 
@@ -240,7 +279,7 @@ Any conversation, not only a manager, can have its own prompt queue:
 - If a turn ends with an error/abort, that item is marked **failed** and auto-advance pauses; press **Reset queue** to return a stuck `sent` item to pending and retry.
 - The queue is stored per conversation and survives plugin reloads.
 
-## Projects
+## [DSH plugin] Projects
 
 A project is the set of workers managed by one project-manager conversation. Different managers are different projects, so nothing mixes:
 
@@ -249,7 +288,7 @@ A project is the set of workers managed by one project-manager conversation. Dif
 - The board groups tasks by project (project name + manager).
 - A worker belongs to exactly one project at a time; unlink it before linking it to another manager.
 
-## Link modes
+## [DSH plugin] Link modes
 
 Each worker is linked in one of two modes:
 
@@ -258,7 +297,7 @@ Each worker is linked in one of two modes:
 
 Choose the mode in the link form, or pass `mode` to `collab_link`.
 
-## Title prefixes
+## [DSH plugin] Title prefixes
 
 Linking adds a prefix to both conversations and removes it when the link ends (or the last worker finishes):
 
@@ -267,7 +306,7 @@ Linking adds a prefix to both conversations and removes it when the link ends (o
 
 The prefix text is configurable and can be turned off.
 
-## Quick start
+## [DSH plugin] Quick start
 
 1. Open the conversation that should manage the project and say:
 
@@ -283,7 +322,7 @@ The prefix text is configurable and can be turned off.
 
 For an existing conversation, call `collab_sessions` to get its id, then `collab_link({ peer: "<sessionId>" })`.
 
-## Tools
+## [DSH plugin] Tools
 
 | Tool | Role | Purpose |
 | --- | --- | --- |
@@ -302,7 +341,7 @@ For an existing conversation, call `collab_sessions` to get its id, then `collab
 
 `collab_status` and the tasks board now include a **`delivery` view** (`state` / `attempts` / `lastError` / `nextRetryAt` / `lastAttemptAt`), so “waiting for report” and “delivery unconfirmed” are distinguishable.
 
-## `/collab` command
+## [DSH plugin] `/collab` command
 
 The settings page uses it; it can also be typed manually:
 
@@ -334,7 +373,7 @@ The settings page uses it; it can also be typed manually:
 
 `--key value` flags are accepted too: `/collab link --peer new`. `/collab tasks` returns the board data (all links plus live state).
 
-## Configuration
+## [DSH plugin] Configuration
 
 The `collab-pair` row in `cordis.patch.yml`:
 
@@ -342,7 +381,7 @@ The `collab-pair` row in `cordis.patch.yml`:
 
 ```yaml
 - id: collab-pair
-  name: 'dsh-collab-pair'
+  name: 'collab-pair'
   config:
     maxRounds: 0             # rounds per worker; 0 = unlimited
     maxRelayChars: 12000     # max characters of the worker's final output in a relay
@@ -366,13 +405,13 @@ The `collab-pair` row in `cordis.patch.yml`:
     prefixWorker: '【员工】'
 ```
 
-## Persistence
+## [DSH plugin] Persistence
 
 One record per worker lives in `$DSH_HOME/storages/collab_pair.json` (storage-domain `collab_pair`, table `links`). Links survive plugin reloads and DSH restarts; without the storage service the plugin falls back to memory and `collab_status.storage` reports `memory`.
 
 Cross-device delivery state also persists in the `collab_pair_remote` domain (`state` table): link outbox up to **20** items per link, remote outbox **20**, remote inbound **20**, and manager digest **50** items. All of it is pruned after **7 days** (`PERSISTED_TTL_MS`), and unfinished queues are restored at startup. The retry schedule is 1s / 5s / 30s / 2m / 10m; after the fifth retry the item is marked `failed`.
 
-## Limits
+## [DSH plugin] Limits
 
 - A worker conversation belongs to one collaboration at a time; a manager can own several workers.
 - Rounds are unlimited by default (`maxRounds: 0`); set a positive number to cap each worker.
@@ -391,44 +430,81 @@ Cross-device delivery state also persists in the `collab_pair_remote` domain (`s
 
 ---
 
-# 中文说明
+# Collab Pair
 
-> 用于大项目的 DSH 协作插件：把项目经理对话与本机/远端员工关联，自动派发、回传并推进阶段；也可以给任意对话预设一串提示词待办，完成一轮自动发下一条。
+> 跨端 Agent Skill + DSH 插件——经理↔员工多对话协作、配对码跨设备、共享单个对话、阶段推进。
 
-[**GitHub**](https://github.com/awa1231/dsh-collab-pair) · [给个 Star ★](https://github.com/awa1231/dsh-collab-pair)
+[**GitHub**](https://github.com/awa1231/collab-pair) · [**npm**](https://www.npmjs.com/package/collab-pair) · [给个 Star ★](https://github.com/awa1231/collab-pair)
 
 ## 安装
 
+Collab Pair = 一份可移植的 Agent Skill + 可选的 DSH 插件。按使用环境任选其一；技能可在任何支持 Agent Skills 的宿主中使用，DSH 插件额外提供协作运行时。
+
+### Claude Code
+
+安装到 `~/.claude/skills/collab-pair/`（或项目内 `.claude/skills/collab-pair/`）：
+
 ```bash
-dsh plugin add dsh-collab-pair
+node skills/install-skill.mjs --target claude
 ```
 
-或在 DSH 的插件管理里用包名 `dsh-collab-pair` 安装。安装后刷新页面，在 **设置 → 协作待办** 打开。界面中英文跟随应用语言。发布包含 **13 个内容文件 + package.json = 14 个条目**，其中包含共享对话用的 `viewer.html`、内置技能 `skills/collab-pair/SKILL.md` 和零依赖安装脚本 `skills/install-skill.mjs`；`check-pack` 会校验这个集合。
+在包或源码根目录执行。加 `--project` 安装到项目内，也可以手动复制 `skills/collab-pair/`（见下文 `智能体技能`）。
 
-**插件只做一件事：把员工对话关联到项目经理对话。** 目标、任务拆解、验收标准都由项目经理在对话里掌握，插件不重复收集。
+### Codex
+
+安装到 `~/.codex/skills/collab-pair/`（或项目内 `.codex/skills/collab-pair/`）：
+
+```bash
+node skills/install-skill.mjs --target codex
+```
+
+加 `--project` 安装到项目内。
+
+### DSH 插件
+
+```bash
+npm i -g collab-pair
+dsh plugin add collab-pair
+```
+
+或在 DSH 的插件管理里用包名 `collab-pair` 安装。安装后刷新页面，在 **设置 → 协作待办** 打开。插件会自动注册内置的 `collab-pair` Agent Skill，无需再单独安装技能。界面中英文跟随应用语言。发布包含 **13 个内容文件 + package.json = 14 个条目**，其中包括共享对话用的 `viewer.html`、`skills/collab-pair/SKILL.md` 和 `skills/install-skill.mjs`；`check-pack` 会校验这个集合。
+
+> **适用范围**：Agent Skill 与共享链接 HTTP 接口可在 Claude Code、Codex 及任意其他 Agent 中使用；标注 **[DSH 插件]** 的章节需要安装本插件的 DeepSeek Harness，DSH 在此基础上提供 `collab_*` 工具与 `/collab` 命令。
+
+## 任意 Agent 用 curl 读写共享对话
+
+DSH 中共享出来的对话可通过普通 HTTP 访问。在 DSH 里用 `/collab share` 或设置页分享卡片生成的链接形如 `http://<host>:<port>/s/<id>?t=<token>`；Claude Code、Codex 或任意 shell 无需插件和账号即可读写。
+
+读取增量事件：
+
+```bash
+curl "http://<host>:<port>/s/<id>/events?t=<token>&since=0&wait=0"
+```
+
+- 返回 JSON 包含 `ok`、`events: [{ seq, at, role, text }]`、`next` 和 `share: { mode, title, status }`；`mode` 位于 `share.mode`（若顶层也返回 `mode`，值相同）。
+- 上一次响应的 `next` 作为下一次的 `since`；`wait` 取 0–20000 ms（0 立即返回，数值越大越接近长轮询，最多 20 秒）。持续读取用 `since=<next>&wait=20000`。
+- `events` 只包含 `seq > since` 的事件，按 `seq` 递增；`next` 是当前可用的最新序号。404 表示分享已停止、过期、未知或 token 错误，应停止轮询。
+
+发送消息（仅 write 档）：
+
+```bash
+curl -X POST "http://<host>:<port>/s/<id>/send" \
+  -H "content-type: application/json" \
+  -d '{"t":"<token>","text":"..."}'
+```
+
+- 成功返回 `{"ok":true,"queued":true}`；`view` 档返回 403 `read-only`；空文本 400；发送过频 429；分享失效或 token 错误 404。写入的文字会作为用户消息注入被共享的对话。
+- **token 即凭据**：链接和请求体里都带有它，不要写进汇报、日志或公开聊天。内容流是明文 HTTP（默认仅局域网可达）；跨网络请放在 HTTPS 隧道后并放行防火墙。从另一台机器访问时用对方的局域网 IP，而不是 `127.0.0.1`。
+
+分享的创建、停止、TTL 与配对设备列表由 DSH 侧管理（`/collab share` 或设置页），详见下文的共享章节。
 
 ## 智能体技能
 
-包内内置了给 Agent 看的技能文件 `skills/collab-pair/SKILL.md`，采用标准 Agent Skills 目录布局（`collab-pair/SKILL.md`，frontmatter 只保留 `name`、`description`、`license`）。宿主提供技能服务时，插件会把它注册为 `collab-pair`；宿主没有技能服务时自动跳过注册，其余功能照常工作。
+Collab Pair 首先是一份可移植的 Agent Skill：`skills/collab-pair/SKILL.md`，采用标准 Agent Skills 布局（frontmatter 只保留 `name`、`description`、`license`）。同一份文件随 DSH 插件发布：宿主提供技能服务时，插件会把它注册为 `collab-pair`；宿主没有技能服务时自动跳过注册，其余功能照常工作。
 
-这份技能是本插件的精简操作手册：何时进入经理模式、如何跨设备配对、共享一个对话、阶段验收与对话待办，以及工具/命令速查和常见坑。当用户要求把活派给多个员工、连接另一台设备、共享当前对话，或按阶段验收推进项目时，Agent 可以按需加载它，不必从 README 推导流程；技能也记录了共享链接的 HTTP 接口，任何 Agent（Claude Code、Codex、普通 shell）都能用 `curl` 读写共享对话。技能只是只读指引，不改变插件行为；目标、任务和验收标准仍由项目经理对话掌握。
+这份技能是本插件的精简操作手册：何时进入经理模式、如何跨设备配对、共享一个对话、阶段验收与对话待办，以及工具/命令速查和常见坑；它也记录了上面共享链接的 HTTP 接口，任何 Agent 都能用 `curl` 读写共享对话。技能只是只读指引，不改变插件行为；目标、任务和验收标准仍由项目经理对话掌握。
 
-### 在其他 Agent 中安装（Claude Code / Codex）
-
-同一份技能目录可以装到 DSH 之外：
-
-- Claude Code：`~/.claude/skills/collab-pair/`（或项目内 `.claude/skills/collab-pair/`）
-- Codex：`~/.codex/skills/collab-pair/`（或项目内 `.codex/skills/collab-pair/`）
-
-在包或源码根目录执行：
-
-```bash
-node skills/install-skill.mjs --target claude,codex
-```
-
-`--project` 装到当前目录的 `.claude/skills/` 与 `.codex/skills/`；`--dest <skills根目录>` 装到指定技能根目录；`--force` 覆盖已有副本——不加时已存在的 `collab-pair/` 会跳过并提示。安装脚本零依赖，Windows 下用 `os.homedir()` 定位用户目录。
-
-也可以手动复制：
+手动复制与安装脚本选项：
 
 ```bash
 mkdir -p ~/.claude/skills ~/.codex/skills
@@ -436,7 +512,9 @@ cp -R skills/collab-pair ~/.claude/skills/
 cp -R skills/collab-pair ~/.codex/skills/
 ```
 
-在 DSH 中不需要手动安装：装入并启用插件后会自动注册同一份内置技能。
+`--target claude,codex` 同时安装到两个用户目录；`--project` 安装到当前目录的 `.claude/skills/` 与 `.codex/skills/`；`--dest <skills根目录>` 装到指定技能根目录；`--force` 覆盖已有副本——不加时已存在的 `collab-pair/` 会跳过并提示。安装脚本零依赖，Windows 下用 `os.homedir()` 定位用户目录。在 DSH 中装入并启用插件后会自动注册同一份技能。
+
+### [DSH 插件] 经理 ↔ 员工模型
 
 一个项目经理可以同时管理**多个员工**，每个员工各自跑自己的轮次：
 
@@ -450,7 +528,7 @@ cp -R skills/collab-pair ~/.codex/skills/
 项目经理收到【协作回报】→ 决定该员工的下一轮，或 collab_done 收尾
 ```
 
-## 可视化设置页
+## [DSH 插件] 可视化设置页
 
 **设置 → 协作待办**，从上到下：
 
@@ -466,7 +544,7 @@ cp -R skills/collab-pair ~/.codex/skills/
 
 在侧栏右键一个对话，选「设为项目经理并启动」：插件会新建并关联一个起始员工，然后给该对话发一条「项目经理模式」指令，让它自己创建更多员工并把执行工作派出去。
 
-### 项目经理模式
+### [DSH 插件] 项目经理模式
 
 对话成为项目经理后，提示词会要求它：
 
@@ -478,17 +556,17 @@ cp -R skills/collab-pair ~/.codex/skills/
 
 页面顶部新增**三步上手**和可展开的**详细说明**；「跨设备协作」与「全部任务」默认收起，点「展开」再看，日常路径（选对话 → 关联/待办 → 验收）一眼可见。
 
-## 中英文
+## [DSH 插件] 中英文
 
 - 设置页跟随应用语言，包内自带中文和英文。
 - 对话里生成的消息由配置 `language` 决定（`zh` / `en`，默认 `zh`）。可在页面顶部「对话消息语言」切换，或用 `/collab language en`；命令会保存配置并重载插件。
 - 内置标题前缀跟随 `language`：中文 `【项目经理】`/`【员工】`，英文 `[Manager]`/`[Worker]`。自定义 `prefixManager`/`prefixWorker` 会覆盖默认；切换语言后重载会自动把已关联对话改成对应前缀。
 
-## 回报汇总
+## [DSH 插件] 回报汇总
 
 一个项目经理有**多个员工**时，回报会先在 `batchWindowSeconds`（默认 30 秒）内收集，或达到 `batchMaxReports`（默认 6 条）时合并成一条汇总，按「阻塞 → 部分完成 → 完成」排序。经理处理完当前汇总后才会发下一条，避免慢经理被刷爆；只有一个员工时仍即时回报。设 `reportBatching: false` 可恢复每条单独投递。
 
-## 挂机运行
+## [DSH 插件] 挂机运行
 
 派发一轮后，员工完成会自动唤醒项目经理，设置页不需要一直开着。长时间项目还有：
 
@@ -498,7 +576,7 @@ cp -R skills/collab-pair ~/.codex/skills/
 
 不需要提醒时设 `autoNudge: false`。
 
-## 跨设备协作
+## [DSH 插件] 跨设备协作
 
 DSH 是本地优先的：登录账号只用来识别设备，并不会在设备之间转发消息。所以插件自带一个很小的中继 hub，各设备**向外连接**它。配合内网穿透即可跨网络使用，员工设备不需要开放入站端口。
 
@@ -541,9 +619,9 @@ DSH 是本地优先的：登录账号只用来识别设备，并不会在设备�
 在一台机器或小 VPS 上启动 hub。**token 现在必须显式提供且至少 8 个字符**（或设置 `COLLAB_HUB_TOKEN`）：缺失、空字符串、`"true"` 或短于 8 位都会打印 usage 并非零退出。默认只绑定 `127.0.0.1`；启动日志只打印 token 的 **SHA-256 指纹**（不再打印原文），并打印 `instance` / `protocol: 2`。
 
 ```bash
-node node_modules/dsh-collab-pair/hub.js --port 8787 --token <足够长的随机密钥>
+node node_modules/collab-pair/hub.js --port 8787 --token <足够长的随机密钥>
 # 默认只允许本机；要让其他设备连接，显式绑定并加 TLS：
-node node_modules/dsh-collab-pair/hub.js --port 8787 --host 0.0.0.0 --token <足够长的随机密钥>
+node node_modules/collab-pair/hub.js --port 8787 --host 0.0.0.0 --token <足够长的随机密钥>
 cloudflared tunnel --url http://127.0.0.1:8787
 ```
 
@@ -587,7 +665,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 - 员工设备已注册别名，经理设备关联了该设备 + 别名；
 - 远程员工在各自机器上执行，**文件不共享**：用共同的 git remote 或网络盘，或让员工在回报里给出 patch/文本。
 
-## 共享单个对话
+## [DSH 插件] 共享单个对话
 
 把一个对话共享成网页，对方无需账号即可打开。
 
@@ -596,11 +674,11 @@ collab_dispatch({ worker: "前端", task: "…" })
 3. `/collab share {"action":"stop","id":"…"}` 立即停止；过期链接返回 404。
 
 - **模式**：`view` 只读，`POST /s/:id/send` 返回 403；`write` 会把提交的文本作为用户消息注入被共享的对话（每分钟最多 30 次）。
-- **HTTP**：`GET /s/:id?t=…` 返回 `viewer.html`；`GET /s/:id/events?t=…&since=…` 增量拉取（无新消息时长轮询最多 20 秒）；`POST /s/:id/send` 接收 `{text}`。
+- **HTTP**：`GET /s/:id?t=…` 返回 `viewer.html`；`GET /s/:id/events?t=…&since=…&wait=…` 返回 `{ ok, events, next, share: { mode, … } }`（增量；`wait` 0–20000 ms，默认无新消息时长轮询最多 20 秒）；`POST /s/:id/send` 接收 `{ t, text }`。任意 Agent 都可以用 `curl` 调用（见上文）。
 - **有效期**：每个分享有 TTL（最短 5 分钟），只保留最近 500 条事件；过期、未知或 token 错误都返回 404。
 - **安全**：链接就是凭据。局域网内是明文 HTTP；要从公网访问，请放在 HTTPS 隧道后，并把链接当作秘密。
 
-### 与已配对设备共享
+### [DSH 插件] 与已配对设备共享
 
 两台设备完成配对（配对码/中继）后，双方会在配对建立、分享 start/stop，以及每 60 秒心跳时通过 `share:announce` 广播自己的分享。设置页的分享面板会分成两段：本机分享、已配对设备的分享。
 
@@ -609,7 +687,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 - **可达性限制**：中继只传列表，打开和内容流是直接走 HTTP 到对方。跨网络且没有隧道/NAT 通路时，列表仍可见，但打开会报 `unreachable`；需要同局域网或 HTTPS 隧道。
 - 只读分享不能发送，`remoteSend` 返回 `read-only`；未知/过期分享返回 `expired`，超时和对端 HTTP 5xx 返回 `unreachable`，不会一直挂住。
 
-## 阶段队列
+## [DSH 插件] 阶段队列
 
 人可以给同一个员工预先写好多个大阶段；完成一个阶段后自动派发下一个。
 
@@ -619,7 +697,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 - 阶段本质就是普通的一轮：员工照常回报；仍有轮次在等待回报时，`complete` 会拒绝。
 - 队列保存在员工关联上；`remove` 删除待开始阶段，`clear` 清空所有待开始阶段。
 
-## 对话待办队列
+## [DSH 插件] 对话待办队列
 
 任意对话（不只是项目经理）都可以有自己的提示词队列：
 
@@ -629,7 +707,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 - 如果某轮以错误/中止结束，该条会标记为 **失败** 并暂停自动连发；点「重置队列」可把卡在 `sent` 的条目退回待发并重试。
 - 队列按对话保存，插件重载后仍在。
 
-## 项目
+## [DSH 插件] 项目
 
 一个项目就是「一个项目经理对话所管理的员工集合」。不同项目经理就是不同项目，互不混淆：
 
@@ -638,7 +716,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 - 看板按项目分组（项目名 + 项目经理）。
 - 一个员工同一时间只属于一个项目；要换项目经理，先解除原关联。
 
-## 关联模式
+## [DSH 插件] 关联模式
 
 每个员工关联时选择一种模式：
 
@@ -647,7 +725,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 在关联表单里选择，或给 `collab_link` 传 `mode`。
 
-## 标题前缀
+## [DSH 插件] 标题前缀
 
 关联时自动给两个对话加前缀，解除（或最后一个员工结束时）自动去掉：
 
@@ -656,7 +734,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 可在配置里改文字或关掉（见下）。
 
-## 快速开始
+## [DSH 插件] 快速开始
 
 1. 打开一个对话作为项目经理，对它说：
    > 关联一个员工，目标是把 XXX 做完，先派发第一轮：……
@@ -668,7 +746,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 已有对话：先 `collab_sessions` 拿到 sessionId，再 `collab_link({ peer: "<sessionId>" })`。
 
-## 工具
+## [DSH 插件] 工具
 
 | 工具 | 角色 | 作用 |
 | --- | --- | --- |
@@ -687,7 +765,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 `collab_status` 与任务看板现在都带 **`delivery` 投递视图**（`state` / `attempts` / `lastError` / `nextRetryAt` / `lastAttemptAt`），可以区分「等待回报」和「投递未确认」。
 
-## `/collab` 命令
+## [DSH 插件] `/collab` 命令
 
 设置页通过它操作，也可以手动输入：
 
@@ -719,7 +797,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 也支持 `--key value`：`/collab link --peer new`。`/collab tasks` 返回看板数据（所有关联 + 运行状态）。
 
-## 配置
+## [DSH 插件] 配置
 
 `cordis.patch.yml` 的 `collab-pair` 行：
 
@@ -727,7 +805,7 @@ collab_dispatch({ worker: "前端", task: "…" })
 
 ```yaml
 - id: collab-pair
-  name: 'dsh-collab-pair'
+  name: 'collab-pair'
   config:
     maxRounds: 0             # 每个员工最多派发多少轮；0 = 不限制
     maxRelayChars: 12000     # 回传时最终产出的最大字符数
@@ -751,13 +829,13 @@ collab_dispatch({ worker: "前端", task: "…" })
     prefixWorker: '【员工】'
 ```
 
-## 持久化
+## [DSH 插件] 持久化
 
 每个员工一条记录，存在 `$DSH_HOME/storages/collab_pair.json`（storage-domain 的 `collab_pair` 域，表 `links`）。插件重载、DSH 重启后自动恢复；存储不可用时退回内存模式，`collab_status` 的 `storage` 字段会显示 `memory`。
 
 跨设备投递状态也持久化在 `collab_pair_remote` 域（`state` 表）：每个 link 的 outbox 上限 **20**、远端 outbox **20**、remote inbound **20**、manager digest **50**；统一 **7 天 TTL**（`PERSISTED_TTL_MS`），未完成队列在启动时恢复。重试间隔为 1s / 5s / 30s / 2m / 10m，第 5 次重试后标记 `failed`。
 
-## 限制
+## [DSH 插件] 限制
 
 - 员工对话同时只能属于一个协作；项目经理可以关联多个员工。
 - 默认不限制轮次（`maxRounds: 0`）；填正数才会给每个员工设上限。

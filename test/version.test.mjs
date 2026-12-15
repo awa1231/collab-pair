@@ -26,13 +26,13 @@ const PACKAGE_FILES = [
 function makeFixture() {
   const root = mkdtempSync(join(tmpdir(), 'collab-version-'))
   const sourceDir = join(root, 'source')
-  const publishDir = join(root, 'publish', 'dsh-collab-pair')
-  const githubDir = join(root, 'github', 'dsh-collab-pair')
+  const publishDir = join(root, 'publish', 'collab-pair')
+  const githubDir = join(root, 'github', 'collab-pair')
   const releasesDir = join(root, 'releases')
   for (const directory of [sourceDir, publishDir, githubDir, releasesDir]) mkdirSync(directory, { recursive: true })
 
   const sourcePackage = {
-    name: '@local/collab-pair',
+    name: 'collab-pair',
     version: VERSION,
     private: true,
     description: 'fixture',
@@ -41,7 +41,7 @@ function makeFixture() {
     engines: { node: '>=20', dsh: '>=0.2.2-rc.1' },
   }
   const publishPackage = {
-    name: 'dsh-collab-pair',
+    name: 'collab-pair',
     version: VERSION,
     description: 'fixture',
     homepage: 'https://example.test/x#readme',
@@ -190,7 +190,7 @@ test('single-tree repo layout (source == publish == github) exits 0', () => {
       encoding: 'utf8',
     })
     assert.equal(result.status, 0, combined(result))
-    assert.match(combined(result), /A source\s+dsh-collab-pair/)
+    assert.match(combined(result), /A source\s+collab-pair/)
   } finally {
     fixture.cleanup()
   }
@@ -215,9 +215,9 @@ test('auto-detects a clean single-tree checkout with no sibling publish tree', (
       encoding: 'utf8',
     })
     assert.equal(result.status, 0, combined(result))
-    assert.match(combined(result), /A source\s+dsh-collab-pair/)
-    assert.match(combined(result), /B publish\s+dsh-collab-pair/)
-    assert.match(combined(result), /C github\s+dsh-collab-pair/)
+    assert.match(combined(result), /A source\s+collab-pair/)
+    assert.match(combined(result), /B publish\s+collab-pair/)
+    assert.match(combined(result), /C github\s+collab-pair/)
   } finally {
     fixture.cleanup()
   }
@@ -226,17 +226,17 @@ test('auto-detects a clean single-tree checkout with no sibling publish tree', (
 test('archived tgz must match the checked version', () => {
   const fixture = makeFixture()
   try {
-    writeFileSync(join(fixture.releasesDir, 'dsh-collab-pair-9.9.8.tgz'), '')
+    writeFileSync(join(fixture.releasesDir, 'collab-pair-9.9.8.tgz'), '')
     const mismatch = run(fixture)
     assert.equal(mismatch.status, 1)
-    assert.match(combined(mismatch), /has no dsh-collab-pair-9\.9\.9\.tgz/)
+    assert.match(combined(mismatch), /has no collab-pair-9\.9\.9\.tgz/)
     assert.match(combined(mismatch), /9\.9\.8\.tgz/)
 
-    rmSync(join(fixture.releasesDir, 'dsh-collab-pair-9.9.8.tgz'))
-    writeFileSync(join(fixture.releasesDir, `dsh-collab-pair-${VERSION}.tgz`), '')
+    rmSync(join(fixture.releasesDir, 'collab-pair-9.9.8.tgz'))
+    writeFileSync(join(fixture.releasesDir, `collab-pair-${VERSION}.tgz`), '')
     const match = run(fixture)
     assert.equal(match.status, 0, combined(match))
-    assert.match(combined(match), new RegExp(`dsh-collab-pair-${VERSION.replaceAll('.', '\\.')}\\.tgz`))
+    assert.match(combined(match), new RegExp(`collab-pair-${VERSION.replaceAll('.', '\\.')}\\.tgz`))
   } finally {
     fixture.cleanup()
   }

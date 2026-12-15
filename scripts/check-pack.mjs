@@ -12,14 +12,14 @@
 
 import { execSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const sourceDir = join(here, '..')
 const candidates = [
   process.env.COLLAB_PACK_DIR,
-  join(sourceDir, '..', 'publish', 'dsh-collab-pair'),
+  join(sourceDir, '..', 'publish', 'collab-pair'),
   sourceDir,
 ].filter((candidate) => typeof candidate === 'string' && candidate !== '')
 const packDir = candidates.find((candidate) => existsSync(join(candidate, 'package.json')))
@@ -106,9 +106,13 @@ for (const required of ['hub.js', 'LICENSE', 'CHANGELOG.md', 'viewer.html', 'ski
 if (files.some((file) => file.endsWith('.tgz'))) {
   problems.push('tarball files must never be packed into the package')
 }
-const publishPackage = basename(packDir) === 'dsh-collab-pair'
+// Source and published packages now share the name `collab-pair`, so the
+// directory name no longer tells them apart: anything outside the source tree
+// is the publish package, and a clean single-tree checkout (no `private`)
+// plays that role too.
+const publishPackage = resolve(packDir) !== resolve(sourceDir) || pkg.private !== true
 if (publishPackage) {
-  if (pkg.name !== 'dsh-collab-pair') problems.push(`publish package name must be dsh-collab-pair (got ${String(pkg.name)})`)
+  if (pkg.name !== 'collab-pair') problems.push(`publish package name must be collab-pair (got ${String(pkg.name)})`)
   if (pkg.private === true) problems.push('publish package.json must not be private')
   if (pkg.scripts?.prepack !== undefined) problems.push('publish package.json must not contain scripts.prepack')
 } else {

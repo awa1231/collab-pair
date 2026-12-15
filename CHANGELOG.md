@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.13.0
+
+> 2026-12-15 发布。**改名为 `collab-pair`，定位升级为跨端 Agent Skill + DSH 插件**：同一份标准 Agent Skill（`skills/collab-pair/SKILL.md`）可装到 Claude Code 与 Codex，也可由 DSH 插件自动注册；DSH 的 `collab_*` 工具与 `/collab` 命令继续提供经理↔员工协作、配对码跨设备、共享单对话、阶段与待办。旧包停止更新并标记弃用，请迁移到 `collab-pair`。回滚点：v1.12.0（npm）。
+
+### 改名与定位
+
+- npm 包名、DSH 插件名与仓库名统一为 `collab-pair`：`npm i -g collab-pair` / `dsh plugin add collab-pair`；仓库为 https://github.com/awa1231/collab-pair ，npm 页面为 https://www.npmjs.com/package/collab-pair 。
+- 改名：旧包 `dsh-collab-pair` → `collab-pair`。旧包已弃用，不再接收 1.13.0 及后续更新；旧版本仍可安装，但建议迁移到 `collab-pair`。
+- Claude Code 安装：`node skills/install-skill.mjs --target claude`，或复制 `skills/collab-pair/` 到 `~/.claude/skills/collab-pair/`（项目内 `.claude/skills/collab-pair/`）；Codex 安装：`--target codex`，或复制到 `~/.codex/skills/collab-pair/`（项目内 `.codex/skills/collab-pair/`）。DSH 插件会自动注册内置技能，无需手动安装技能。
+- README 全篇重写为“Agent Skill（Claude Code / Codex / DSH）”优先：顶部给出三种安装方式；把任意 Agent 用 `curl` 读写共享对话（`/s/:id/events`、`/s/:id/send`）提到靠前；配对码、共享对话、阶段队列、待办队列、配置、限制、ntfy 稳定性等功能章节保留；DSH 专属章节统一标注 `[DSH plugin]` / `[DSH 插件]`。
+- `skills/collab-pair/SKILL.md` 的 `description` 更新为跨端触发语（含 Claude Code / Codex / DSH 与中文触发词），正文统一使用 `collab-pair`；frontmatter 仍只有 `name` / `description` / `license`，行数保持在 120–180。
+- `skills/install-skill.mjs` 的用途说明统一使用 `collab-pair` 名称，安装路径与 `--target` / `--project` / `--dest` / `--force` 行为不变。
+
 ## 1.12.0
 
 > 2026-12-15 发布。新增**内置 Agent Skill**：标准 Agent Skills 布局（`skills/collab-pair/SKILL.md`，frontmatter 仅 `name`/`description`/`license`），装插件后 DSH 自动注册为 `collab-pair` 技能；同一份文件可复制到 `~/.claude/skills/collab-pair/`（Claude Code）或 `~/.codex/skills/collab-pair/`（Codex），附 `skills/install-skill.mjs` 一键安装（`--target claude,codex`、`--project`、`--dest`、`--force`）。SKILL.md 含 DSH 工具/命令操作手册，以及任意 Agent 用 curl 读写共享对话（`/s/:id/events`、`/s/:id/send`）的协议说明。回滚点：v1.11.0（npm）。

@@ -8,7 +8,7 @@
 //   3. CHANGELOG first released "## x.y.z" heading == that version
 //      (a top "## x.y.z（进行中）" section is printed but skipped, because the
 //       version is bumped only after the three batches are merged)
-//   4. when a dsh-collab-pair-<version>.tgz exists, it is the matching one;
+//   4. when a collab-pair-<version>.tgz exists, it is the matching one;
 //      tgz files must live in publish/dist/releases, not in the package dir
 //
 // Test hooks:
@@ -28,8 +28,8 @@ function findWorkspace(start) {
   let directory = start
   for (let depth = 0; depth < 6; depth += 1) {
     if (existsSync(join(directory, 'collab-pair', 'package.json'))
-      && existsSync(join(directory, 'publish', 'dsh-collab-pair', 'package.json'))
-      && existsSync(join(directory, 'github', 'dsh-collab-pair', 'package.json'))) {
+      && existsSync(join(directory, 'publish', 'collab-pair', 'package.json'))
+      && existsSync(join(directory, 'github', 'collab-pair', 'package.json'))) {
       return directory
     }
     const parent = dirname(directory)
@@ -43,9 +43,9 @@ const workspace = findWorkspace(here)
 const sourceDir = process.env.COLLAB_VERSION_SOURCE
   ?? (workspace === undefined ? join(here, '..') : join(workspace, 'collab-pair'))
 let publishDir = process.env.COLLAB_VERSION_PUBLISH
-  ?? (workspace === undefined ? undefined : join(workspace, 'publish', 'dsh-collab-pair'))
+  ?? (workspace === undefined ? undefined : join(workspace, 'publish', 'collab-pair'))
 let githubDir = process.env.COLLAB_VERSION_GITHUB
-  ?? (workspace === undefined ? undefined : join(workspace, 'github', 'dsh-collab-pair'))
+  ?? (workspace === undefined ? undefined : join(workspace, 'github', 'collab-pair'))
 let releasesDir = process.env.COLLAB_VERSION_RELEASES
   ?? (workspace === undefined ? undefined : join(workspace, 'publish', 'dist', 'releases'))
 
@@ -54,19 +54,22 @@ let releasesDir = process.env.COLLAB_VERSION_RELEASES
 // same index.js/CHANGELOG/engine/package checks still run without any
 // cross-tree path. This is also covered by test/version.test.mjs.
 if (publishDir === undefined || githubDir === undefined || releasesDir === undefined) {
-  let sourceName
+  let sourcePackage
   try {
-    sourceName = JSON.parse(readFileSync(join(sourceDir, 'package.json'), 'utf8').replace(/^\uFEFF/, '')).name
+    sourcePackage = JSON.parse(readFileSync(join(sourceDir, 'package.json'), 'utf8').replace(/^\uFEFF/, ''))
   } catch {
-    sourceName = undefined
+    sourcePackage = undefined
   }
-  if (sourceName === 'dsh-collab-pair') {
+  // A clean published checkout is a single tree without `private: true`. The
+  // dev source tree also carries name `collab-pair` but stays private, so it
+  // still expects the sibling publish/ and github/ trees.
+  if (sourcePackage?.name === 'collab-pair' && sourcePackage?.private !== true) {
     publishDir ??= sourceDir
     githubDir ??= sourceDir
     releasesDir ??= join(sourceDir, 'dist', 'releases')
   } else {
-    publishDir ??= join(here, '..', '..', 'publish', 'dsh-collab-pair')
-    githubDir ??= join(here, '..', '..', 'github', 'dsh-collab-pair')
+    publishDir ??= join(here, '..', '..', 'publish', 'collab-pair')
+    githubDir ??= join(here, '..', '..', 'github', 'collab-pair')
     releasesDir ??= join(here, '..', '..', 'publish', 'dist', 'releases')
   }
 }
@@ -106,11 +109,11 @@ if (typeof version === 'string' && version !== '') {
 
 if (singleTree) {
   // GitHub checkout: one tree plays the role of source, publish and repo.
-  check(source?.name === 'dsh-collab-pair', `repo package name must be dsh-collab-pair (got ${String(source?.name)})`)
+  check(source?.name === 'collab-pair', `repo package name must be collab-pair (got ${String(source?.name)})`)
 } else {
-  check(source?.name === '@local/collab-pair', `A source name must be @local/collab-pair (got ${String(source?.name)})`)
-  check(publish?.name === 'dsh-collab-pair', `B publish name must be dsh-collab-pair (got ${String(publish?.name)})`)
-  check(github?.name === 'dsh-collab-pair', `C github name must be dsh-collab-pair (got ${String(github?.name)})`)
+  check(source?.name === 'collab-pair', `A source name must be collab-pair (got ${String(source?.name)})`)
+  check(publish?.name === 'collab-pair', `B publish name must be collab-pair (got ${String(publish?.name)})`)
+  check(github?.name === 'collab-pair', `C github name must be collab-pair (got ${String(github?.name)})`)
 }
 
 // index.js ENGINE
@@ -164,13 +167,13 @@ check(publishNode !== undefined && Number(publishNode) >= 20, 'B publish package
 // tgz files must live in the release archive, not in the package directory
 let tgzLabel = 'none for this version (skipped)'
 if (typeof version === 'string') {
-  const name = `dsh-collab-pair-${version}.tgz`
+  const name = `collab-pair-${version}.tgz`
   const candidates = [join(publishDir, name), join(releasesDir, name)]
   const found = candidates.find((candidate) => existsSync(candidate))
   if (found !== undefined) {
     tgzLabel = found
   } else if (existsSync(releasesDir)) {
-    const archived = readdirSync(releasesDir).filter((entry) => entry.startsWith('dsh-collab-pair-') && entry.endsWith('.tgz'))
+    const archived = readdirSync(releasesDir).filter((entry) => entry.startsWith('collab-pair-') && entry.endsWith('.tgz'))
     if (archived.length > 0) {
       check(false, `tgz archive has no ${name} (found: ${archived.join(', ')})`)
     }

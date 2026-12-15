@@ -14,7 +14,7 @@
  * opened through the optional `storageDomain` service, with an in-memory
  * fallback when it is unavailable.
  *
- * @module @local/collab-pair
+ * @module collab-pair
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -74,7 +74,7 @@ const DEFAULT_SKILL_DESCRIPTION = '双对话协作：把项目经理对话与多
 const PROMPT_TIMEOUT_MS = 180000
 const QUEUE_LIMIT = 100
 const QUEUE_DONE_LIMIT = 20
-const ENGINE = 'collab-pair/1.12.0'
+const ENGINE = 'collab-pair/1.13.0'
 const PREFIX_DEFAULTS = {
   zh: { manager: '【项目经理】', worker: '【员工】' },
   en: { manager: '[Manager]', worker: '[Worker]' },

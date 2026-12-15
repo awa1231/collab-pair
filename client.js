@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-collab-pair',
+  id: 'collab-pair',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -2009,7 +2009,7 @@ window.__ModuleLoader__.load({
       const sectionTitleView = (text) => h('h3', { style: S.sectionTitle }, text)
 
       const starLink = h('a', {
-        href: 'https://github.com/awa1231/dsh-collab-pair',
+        href: 'https://github.com/awa1231/collab-pair',
         target: '_blank',
         rel: 'noreferrer noopener',
         style: S.starLink,

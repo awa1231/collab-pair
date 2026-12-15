@@ -1,6 +1,6 @@
 ---
 name: collab-pair
-description: Use when the user asks for multi-agent collaboration, a project-manager conversation dispatching work to workers, cross-device pairing, sharing a conversation link, stage acceptance, or a conversation to-do queue. 中文触发词：派活、多员工、项目经理、建员工、跨设备配对、连接另一台设备、配对码、共享对话、分享链接、view/write 回话、阶段、验收、打回、重试、对话待办、提示词队列。Works in DSH (collab_* tools and /collab commands) and in Claude Code / Codex through the shared-link HTTP API (curl).
+description: Use when the user asks for multi-agent collaboration, a project-manager conversation dispatching work to workers, cross-device pairing, sharing a conversation link, stage acceptance, or a conversation to-do queue. 中文触发词：派活、多员工、项目经理、建员工、跨设备配对、连接另一台设备、配对码、共享对话、分享链接、view/write 回话、阶段、验收、打回、重试、对话待办、提示词队列。Works in Claude Code / Codex / DSH: shared links are read and written from any agent with curl; DSH adds the collab_* tools and /collab commands.
 license: MIT
 ---
 
@@ -52,7 +52,7 @@ curl -X POST "http://<host>:<port>/s/<id>/send" \
 
 ## 3. 在 DSH 中：工具、命令与协作流程
 
-以下内容只在安装了 `dsh-collab-pair` 并暴露这些工具的 DSH 会话中可用；其他 Agent 只作背景了解。
+以下内容只在安装了 `collab-pair` 并暴露这些工具的 DSH 会话中可用；其他 Agent 只作背景了解。
 
 ### 快速判断
 

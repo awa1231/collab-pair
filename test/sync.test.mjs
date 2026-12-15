@@ -47,7 +47,7 @@ const PACKAGE_FILES = [
 ]
 
 const SOURCE_PACKAGE = {
-  name: '@local/collab-pair',
+  name: 'collab-pair',
   version: '9.9.9',
   private: true,
   type: 'module',
@@ -67,7 +67,7 @@ const SOURCE_PACKAGE = {
 function makeFixture() {
   const root = mkdtempSync(join(tmpdir(), 'collab-sync-'))
   const sourceDir = join(root, 'collab-pair')
-  const targetDir = join(root, 'publish', 'dsh-collab-pair')
+  const targetDir = join(root, 'publish', 'collab-pair')
   mkdirSync(sourceDir, { recursive: true })
   const writeSource = (relativePath, content) => {
     const file = join(sourceDir, relativePath)
@@ -76,8 +76,8 @@ function makeFixture() {
   }
   writeSource('package.json', `${JSON.stringify(SOURCE_PACKAGE, null, 2)}\n`)
   writeSource('index.js', 'export const fixture = true\n')
-  writeSource('client.js', "const definition = { id: '@local/collab-pair' }\nexport default definition\n")
-  writeSource('cordis.patch.yml', "- id: collab-pair\n  name: '@local/collab-pair'\n")
+  writeSource('client.js', "const definition = { id: 'collab-pair' }\nexport default definition\n")
+  writeSource('cordis.patch.yml', "- id: collab-pair\n  name: 'collab-pair'\n")
   writeSource('hub.js', '// fixture hub\n')
   writeSource('icon.svg', '<svg></svg>\n')
   writeSource('viewer.html', '<!doctype html><title>viewer fixture</title>\n')
@@ -143,14 +143,12 @@ test('sync copies the payload, rewrites ids and generates package.json', () => {
     }
 
     const client = readFileSync(join(fixture.targetDir, 'client.js'), 'utf8')
-    assert.match(client, /id: 'dsh-collab-pair'/)
-    assert.doesNotMatch(client, /@local\/collab-pair/)
+    assert.match(client, /id: 'collab-pair'/)
     const patch = readFileSync(join(fixture.targetDir, 'cordis.patch.yml'), 'utf8')
-    assert.match(patch, /name: 'dsh-collab-pair'/)
-    assert.doesNotMatch(patch, /@local\/collab-pair/)
+    assert.match(patch, /name: 'collab-pair'/)
 
     const pkg = JSON.parse(readFileSync(join(fixture.targetDir, 'package.json'), 'utf8'))
-    assert.equal(pkg.name, 'dsh-collab-pair')
+    assert.equal(pkg.name, 'collab-pair')
     assert.equal(pkg.version, '9.9.9')
     assert.equal(pkg.private, undefined)
     assert.equal(pkg.scripts, undefined)
@@ -253,6 +251,25 @@ test('sync propagates a version change from source package.json', () => {
     assert.equal(runSync(fixture).status, 0)
     const pkg = JSON.parse(readFileSync(join(fixture.targetDir, 'package.json'), 'utf8'))
     assert.equal(pkg.version, '9.9.10')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('sync rewrites a legacy local registration id to collab-pair', () => {
+  const fixture = makeFixture()
+  try {
+    const legacyId = ['@local', 'collab-pair'].join('/')
+    writeFileSync(join(fixture.sourceDir, 'client.js'), `const definition = { id: '${legacyId}' }\nexport default definition\n`)
+    writeFileSync(join(fixture.sourceDir, 'cordis.patch.yml'), `- id: collab-pair\n  name: '${legacyId}'\n`)
+    const result = runSync(fixture)
+    assert.equal(result.status, 0, combined(result))
+    const client = readFileSync(join(fixture.targetDir, 'client.js'), 'utf8')
+    assert.match(client, /id: 'collab-pair'/)
+    assert.ok(!client.includes(legacyId), 'legacy id must not survive in client.js')
+    const patch = readFileSync(join(fixture.targetDir, 'cordis.patch.yml'), 'utf8')
+    assert.match(patch, /name: 'collab-pair'/)
+    assert.ok(!patch.includes(legacyId), 'legacy id must not survive in cordis.patch.yml')
   } finally {
     fixture.cleanup()
   }

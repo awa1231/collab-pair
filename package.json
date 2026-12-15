@@ -1,22 +1,26 @@
 {
-  "name": "dsh-collab-pair",
-  "version": "1.12.0",
+  "name": "collab-pair",
+  "version": "1.13.0",
   "type": "module",
-  "description": "For large projects: link a project-manager conversation with local or remote workers across devices (temporary or permanent), dispatch each round from the manager, relay results automatically, pre-write a stage queue that advances when a stage completes, and manage it all from a visual Settings page and a conversation context menu. Includes a relay hub and a free ntfy.sh transport for cross-device runs.",
+  "description": "Agent Skill + DSH plugin: link a project-manager conversation with workers, pair devices, share a single conversation",
   "license": "MIT",
   "author": "awa1231",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/awa1231/dsh-collab-pair.git"
+    "url": "git+https://github.com/awa1231/collab-pair.git"
   },
-  "homepage": "https://github.com/awa1231/dsh-collab-pair#readme",
+  "homepage": "https://github.com/awa1231/collab-pair#readme",
   "bugs": {
-    "url": "https://github.com/awa1231/dsh-collab-pair/issues"
+    "url": "https://github.com/awa1231/collab-pair/issues"
   },
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
+    "agent-skill",
+    "claude-code",
+    "codex",
+    "skills",
     "collaboration",
     "multi-agent",
     "project-manager"
